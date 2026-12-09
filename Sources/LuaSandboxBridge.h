@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-char *rbx_lua_run_sandbox(const char *script_utf8, int max_instructions);
-void rbx_lua_free_string(char *ptr);
+const char *run_lua_sandbox_deobfuscator(const char *script_utf8, int32_t max_instructions, int32_t max_time_ms);
+void free_lua_sandbox_result(const char *ptr);
 
 #endif
