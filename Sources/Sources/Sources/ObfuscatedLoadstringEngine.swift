@@ -1,6 +1,25 @@
 import CryptoKit
 import Foundation
 
+enum ExtractionMode: String, CaseIterable, Identifiable, Sendable {
+    case fast = "Nhanh"
+    case thorough = "Kĩ lưỡng"
+    case deep = "Chuyên sâu"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .fast:
+            return "Gỡ link, gộp chuỗi \"..\" & tách dòng tức thì (không chạy Sandbox)"
+        case .thorough:
+            return "Gộp chuỗi, chuyển cú pháp Luau, chạy Sandbox 4s & lọc URL/local"
+        case .deep:
+            return "Sandbox 10s, bóc tối đa 6 tầng ẩn, giải mã UTF-8 & làm sạch sâu"
+        }
+    }
+}
+
 enum LoadstringKind: String, Sendable {
     case httpGetStandard = "Roblox HttpGet / Link trực tiếp"
     case keyProtectedLoader = "Loader mã hóa có Script Key"
@@ -87,10 +106,7 @@ enum ObfuscatedLoadstringEngine {
             in: searchCorpus
         )
 
-        let rawURLs = uniqueMatches(
-            pattern: #"https?://[^\s"'<>)\]]+"#,
-            in: searchCorpus
-        )
+        let rawURLs = uniqueMatches(pattern: #"https?://[^\s"'<>)\]]+"#, in: searchCorpus)
         let normalizedURLs = uniqueOrdered(rawURLs.map { normalizeToRawURL($0) })
 
         let hasLoaderOrCode = searchCorpus.range(
@@ -131,10 +147,10 @@ enum ObfuscatedLoadstringEngine {
             summary = "Link Git/GitHub (đã tự chuyển chuẩn Raw, hỗ trợ Private Token)."
         } else if !normalizedURLs.isEmpty {
             kind = .httpGetStandard
-            summary = "Hợp lệ (\(normalizedURLs.count) link — hỗ trợ tự đổi Raw & lọc HTML)."
+            summary = "Hợp lệ (\(normalizedURLs.count) link — tự đổi Raw & lọc HTML)."
         } else {
             kind = .inlineEncoded
-            summary = "Mã nguồn Lua trực tiếp — sẵn sàng chạy Sandbox & làm sạch local."
+            summary = "Mã nguồn Lua trực tiếp — sẵn sàng tách & làm sạch local."
         }
 
         return RobloxParseResult(
@@ -147,7 +163,6 @@ enum ObfuscatedLoadstringEngine {
         )
     }
 
-    /// Tự động đổi hầu hết các link web phổ biến (GitHub blob, Pastebin, Pastefy, Gist, Rentry, GitLab...) sang link Raw
     static func normalizeToRawURL(_ raw: String) -> String {
         var urlStr = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"'`,;)>]}"))
         if urlStr.hasPrefix("http://raw.githubusercontent.com") {
@@ -156,102 +171,76 @@ enum ObfuscatedLoadstringEngine {
         guard let url = URL(string: urlStr), let host = url.host?.lowercased() else {
             return urlStr
         }
-
         let path = url.path
 
-        // GitHub blob / raw -> raw.githubusercontent.com
         if host == "github.com" || host == "www.github.com" {
             let parts = path.split(separator: "/").map(String.init)
             if parts.count >= 5 && (parts[2] == "blob" || parts[2] == "raw") {
-                let user = parts[0]
-                let repo = parts[1]
-                let rest = parts[3...].joined(separator: "/")
-                return "https://raw.githubusercontent.com/\(user)/\(repo)/\(rest)"
+                return "https://raw.githubusercontent.com/\(parts[0])/\(parts[1])/\(parts[3...].joined(separator: "/"))"
             }
         }
-
-        // GitHub Gist -> gist.githubusercontent.com/.../raw
         if host == "gist.github.com" {
             let parts = path.split(separator: "/").map(String.init)
             if parts.count >= 2 && !path.hasSuffix("/raw") {
                 return "https://gist.githubusercontent.com/\(parts[0])/\(parts[1])/raw"
             }
         }
-
-        // Pastebin -> pastebin.com/raw/ID
         if host == "pastebin.com" || host == "www.pastebin.com" {
             let parts = path.split(separator: "/").map(String.init)
             if parts.count == 1 && parts[0].lowercased() != "raw" {
                 return "https://pastebin.com/raw/\(parts[0])"
             }
         }
-
-        // Pastefy -> pastefy.app/ID/raw
         if host == "pastefy.app" || host == "www.pastefy.app" {
             let parts = path.split(separator: "/").map(String.init)
-            if parts.count == 1 {
-                return "https://pastefy.app/\(parts[0])/raw"
-            }
+            if parts.count == 1 { return "https://pastefy.app/\(parts[0])/raw" }
         }
-
-        // Rentry -> rentry.co/ID/raw
         if host == "rentry.co" || host == "rentry.org" {
             let parts = path.split(separator: "/").map(String.init)
-            if parts.count == 1 {
-                return "https://\(host)/\(parts[0])/raw"
-            }
+            if parts.count == 1 { return "https://\(host)/\(parts[0])/raw" }
         }
-
-        // Hastebin -> hastebin.com/raw/ID
         if host == "hastebin.com" || host == "www.hastebin.com" {
             let parts = path.split(separator: "/").map(String.init)
             if parts.count == 1 && parts[0].lowercased() != "raw" {
                 return "https://hastebin.com/raw/\(parts[0])"
             }
         }
-
-        // Dpaste -> dpaste.org/ID/raw
         if host == "dpaste.org" {
             let parts = path.split(separator: "/").map(String.init)
-            if parts.count == 1 {
-                return "https://dpaste.org/\(parts[0])/raw"
-            }
+            if parts.count == 1 { return "https://dpaste.org/\(parts[0])/raw" }
         }
-
-        // GitLab /-/blob/ -> /-/raw/
         if host.contains("gitlab.com") && path.contains("/-/blob/") {
             return urlStr.replacingOccurrences(of: "/-/blob/", with: "/-/raw/")
         }
-
-        // Codeberg /src/branch/ -> /raw/branch/
         if host == "codeberg.org" && path.contains("/src/branch/") {
             return urlStr.replacingOccurrences(of: "/src/branch/", with: "/raw/branch/")
         }
-
-        // Bitbucket /src/ -> /raw/
         if host == "bitbucket.org" && path.contains("/src/") {
             return urlStr.replacingOccurrences(of: "/src/", with: "/raw/")
         }
-
         return urlStr
     }
 
-    // MARK: - Multi-Layer Local Extractor
+    // MARK: - 3-Mode Local Extractor
 
     static func extractToLocal(
         from rawInput: String,
         config: PrivateFetchConfig,
-        maxDepth: Int = 6
+        maxDepth: Int = 6,
+        mode: ExtractionMode = .thorough
     ) async throws -> LocalExtractionResult {
         var current = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         var layers = 0
-        var steps: [String] = []
+        var steps: [String] = ["Chế độ tách: \(mode.rawValue) — \(mode.subtitle)."]
         var lastFetchedURL: String?
         var fetchedURLSet: Set<String> = []
         var cachedSandboxOutput: String?
 
-        while layers < maxDepth {
-            // 1. Gỡ các vỏ bọc loadstring mã hóa chuỗi cơ bản
+        let effectiveDepth = mode == .fast ? min(maxDepth, 3) : maxDepth
+        let sandboxInstructions: Int32 = mode == .deep ? 150_000_000 : 45_000_000
+        let sandboxTimeMs: Int32 = mode == .deep ? 10_000 : 4_000
+
+        while layers < effectiveDepth {
             if let unwrapped = unwrapStrictInlineLoadstring(from: current),
                unwrapped != current,
                !unwrapped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -262,7 +251,6 @@ enum ObfuscatedLoadstringEngine {
                 continue
             }
 
-            // 2. Nhận diện link trần hoặc loader gọi HttpGet / request (hỗ trợ cả đoạn có script_key & config tới 6000 ký tự)
             let isBareURL = current.range(of: #"^https?://\S+$"#, options: .regularExpression) != nil
             let isLoaderShell = current.count <= 6000
                 && current.range(
@@ -286,45 +274,50 @@ enum ObfuscatedLoadstringEngine {
                 continue
             }
 
-            // 3. Nếu đang là mã hóa VM / loader ẩn, chạy nhanh Lua Sandbox để xem có bung ra loadstring gốc hoặc URL tầng 2 không
-            let quickReport = analyzePayload(current)
-            if quickReport.isVMObfuscated {
-                let sbOut = await Task.detached(priority: .userInitiated) {
-                    runSandboxWithLuauFallback(current, maxInstructions: 150_000_000, maxTimeMs: 10_000)
-                }.value
-                cachedSandboxOutput = sbOut
+            // Chỉ dùng Sandbox để bóc tiếp tầng động ở chế độ Kĩ lưỡng & Chuyên sâu
+            if mode != .fast {
+                let quickReport = analyzePayload(current)
+                if quickReport.isVMObfuscated {
+                    let sbOut = await Task.detached(priority: .userInitiated) {
+                        runSandboxWithLuauFallback(
+                            current,
+                            maxInstructions: sandboxInstructions,
+                            maxTimeMs: sandboxTimeMs
+                        )
+                    }.value
+                    cachedSandboxOutput = sbOut
 
-                // 3a. Nếu Sandbox bắt được mã nguồn thật truyền vào loadstring(...) -> bóc thẳng sang tầng mới!
-                if let unpacked = extractBetweenMarkers(
-                    in: sbOut,
-                    start: "-- <<<RBX_UNPACKED_START>>>\n",
-                    end: "\n-- <<<RBX_UNPACKED_END>>>"
-                ) {
-                    let trimmedUnpacked = unpacked.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let isMockDummy = trimmedUnpacked.contains("return setmetatable({}, { __index = function()")
-                    if !trimmedUnpacked.isEmpty && !isMockDummy && trimmedUnpacked != current && trimmedUnpacked.count >= 12 {
-                        layers += 1
-                        steps.append("Lớp \(layers): Lua Sandbox giải mã trực tiếp tầng loadstring động (\(trimmedUnpacked.count) ký tự).")
-                        current = trimmedUnpacked
-                        cachedSandboxOutput = nil
-                        continue
+                    if let unpacked = extractBetweenMarkers(
+                        in: sbOut,
+                        start: "-- <<<RBX_UNPACKED_START>>>\n",
+                        end: "\n-- <<<RBX_UNPACKED_END>>>"
+                    ) {
+                        let trimmedUnpacked = unpacked.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let isMockDummy = trimmedUnpacked.contains("return setmetatable({}, { __index = function()")
+                        if !trimmedUnpacked.isEmpty && !isMockDummy && trimmedUnpacked != current && trimmedUnpacked.count >= 12 {
+                            layers += 1
+                            steps.append("Lớp \(layers): Lua Sandbox bóc trực tiếp tầng loadstring động (\(trimmedUnpacked.count) ký tự).")
+                            current = trimmedUnpacked
+                            cachedSandboxOutput = nil
+                            continue
+                        }
                     }
-                }
 
-                // 3b. Nếu đây là loader nhỏ/trung bình (< 180KB) và Sandbox bắt được URL ẩn gọi HttpGet -> tự tải tiếp!
-                let hiddenRuntimeURLs = extractMarkedURLs(in: sbOut).map { normalizeToRawURL($0) }
-                if current.count <= 180_000,
-                   let hiddenURL = hiddenRuntimeURLs.first(where: { !fetchedURLSet.contains($0) }) {
-                    fetchedURLSet.insert(hiddenURL)
-                    if let fetched = try? await fetchSource(from: hiddenURL, config: config),
-                       fetched.count >= 16 {
-                        layers += 1
-                        lastFetchedURL = hiddenURL
-                        let hostName = URL(string: hiddenURL)?.host ?? "URL ẩn"
-                        steps.append("Lớp \(layers): Tự tải URL tầng 2 bắt được từ Sandbox (\(hostName), \(fetched.count) ký tự).")
-                        current = fetched.trimmingCharacters(in: .whitespacesAndNewlines)
-                        cachedSandboxOutput = nil
-                        continue
+                    let hiddenRuntimeURLs = extractMarkedURLs(in: sbOut).map { normalizeToRawURL($0) }
+                    if mode == .deep,
+                       current.count <= 180_000,
+                       let hiddenURL = hiddenRuntimeURLs.first(where: { !fetchedURLSet.contains($0) }) {
+                        fetchedURLSet.insert(hiddenURL)
+                        if let fetched = try? await fetchSource(from: hiddenURL, config: config),
+                           fetched.count >= 16 {
+                            layers += 1
+                            lastFetchedURL = hiddenURL
+                            let hostName = URL(string: hiddenURL)?.host ?? "URL ẩn"
+                            steps.append("Lớp \(layers): Tự tải URL tầng 2 từ Sandbox (\(hostName), \(fetched.count) ký tự).")
+                            current = fetched.trimmingCharacters(in: .whitespacesAndNewlines)
+                            cachedSandboxOutput = nil
+                            continue
+                        }
                     }
                 }
             }
@@ -332,56 +325,99 @@ enum ObfuscatedLoadstringEngine {
             break
         }
 
-        if steps.isEmpty {
+        if layers == 0 {
             steps.append("Giữ nguyên mã nguồn hiện tại làm bản local.")
         }
 
         var report = analyzePayload(current)
         let header = """
         -- Extracted to Local Luau (.lua)
-        -- Engine: RBX Local v3.0 (Universal Link + Lua 5.1 Sandbox + UTF-8 Reconstructor)
+        -- Engine: RBX Local v3.1 | Mode: \(mode.rawValue)
         -- Layers unwrapped: \(layers) | Size: \(current.count) chars | SHA-256: \(report.sha256Short)
         -- Detector: \(report.obfuscatorName)
         """
 
         let rawWithHeader = header + "\n\n" + current
-
         let precomputedSandbox = cachedSandboxOutput
+
         let deepOutput: (formatted: String, extraSteps: [String], locals: [String], runtimeURLs: [String]) =
             await Task.detached(priority: .userInitiated) {
-                // Nếu đã là Luau thuần -> làm sạch chuỗi escape & tách dòng chuẩn local
+                // Luau thuần (không bị đóng gói VM)
                 if !report.isVMObfuscated {
-                    let decoded = decodeSafeEscapedLiteralsInPlace(current)
-                    let beautified = decoded.count <= 150_000 ? beautifyLuau(decoded) : decoded
+                    let cleaned = staticCleanLuau(current, decodeCharCalls: mode != .fast)
+                    let beautified = cleaned.count <= 200_000 ? beautifyLuau(cleaned) : cleaned
                     let locals = extractLocalDeclarations(in: beautified)
-                    return (header + "\n\n" + beautified, ["Định dạng sạch mã Luau local hoàn chỉnh."], locals, [])
+                    return (header + "\n\n" + beautified, ["Đã gộp chuỗi & tách dòng chuẩn Luau local."], locals, [])
                 }
 
+                // CHẾ ĐỘ 1: NHANH (làm sạch tĩnh + tách dòng chuẩn ngay lập tức, không chạy Sandbox)
+                if mode == .fast {
+                    let sample = String(current.prefix(45_000))
+                    let cleaned = staticCleanLuau(sample, decodeCharCalls: true)
+                    let foundURLs = uniqueMatches(pattern: #"https?://[^\s"'<>)\]]+"#, in: cleaned)
+                    var out = header + "\n\n"
+                    if !foundURLs.isEmpty {
+                        out += "-- URL phát hiện sau khi gộp chuỗi:\nlocal DETECTED_URLS = {\n"
+                        for u in foundURLs { out += "    \"\(escapeForLuaDoubleQuote(u))\",\n" }
+                        out += "}\n\n"
+                    }
+                    out += "-- ==========================================================\n"
+                    out += "-- MÃ NGUỒN ĐÃ GỘP CHUỖI & TÁCH DÒNG (CHẾ ĐỘ NHANH)\n"
+                    out += "-- ==========================================================\n"
+                    out += beautifyLuau(cleaned)
+                    if current.count > 45_000 {
+                        out += "\n\n-- ... (Còn \(current.count - 45_000) ký tự phía sau — chuyển sang Kĩ lưỡng/Chuyên sâu để phân tích toàn file) ..."
+                    }
+                    let locals = extractLocalDeclarations(in: out)
+                    return (out, ["Chế độ Nhanh: Gộp chuỗi \"..\", giải mã ASCII & tách dòng hoàn tất."], locals, foundURLs)
+                }
+
+                // CHẾ ĐỘ 2 (KĨ LƯỠNG) & CHẾ ĐỘ 3 (CHUYÊN SÂU)
                 var extraNotes: [String] = []
                 let sandboxText = precomputedSandbox
-                    ?? runSandboxWithLuauFallback(current, maxInstructions: 150_000_000, maxTimeMs: 10_000)
+                    ?? runSandboxWithLuauFallback(
+                        current,
+                        maxInstructions: sandboxInstructions,
+                        maxTimeMs: sandboxTimeMs
+                    )
                 let cleanedSandbox = stripInternalMarkers(from: sandboxText)
-
                 let sandboxWorked = sandboxText.hasPrefix("-- [SANDBOX_OK]")
                 let isLuauOnlySyntax = sandboxText.hasPrefix("-- [SANDBOX_SYNTAX_FALLBACK]")
 
                 var combined = header + "\n\n"
 
+                // Tiền xử lý tĩnh phần đầu để gộp chuỗi "a".."b", giải mã string.char(...) & lộ URL ẩn
+                let staticLimit = mode == .deep ? 95_000 : 45_000
+                let staticSample = staticCleanLuau(String(current.prefix(staticLimit)), decodeCharCalls: true)
+                let staticURLs = uniqueMatches(pattern: #"https?://[^\s"'<>)\]]+"#, in: staticSample)
+
+                if !staticURLs.isEmpty {
+                    combined += "-- ==========================================================\n"
+                    combined += "-- [0] URL / ENDPOINT LỘ RA SAU KHI GỘP CHUỖI (\(staticURLs.count))\n"
+                    combined += "-- ==========================================================\n"
+                    combined += "local STATIC_DECODED_URLS = {\n"
+                    for u in staticURLs {
+                        combined += "    \"\(escapeForLuaDoubleQuote(u))\",\n"
+                    }
+                    combined += "}\n\n"
+                    extraNotes.append("Gộp chuỗi \"..\": Phát hiện \(staticURLs.count) URL ẩn trong phần vỏ loader.")
+                }
+
                 if sandboxWorked {
-                    extraNotes.append("Lua 5.1 Sandbox v3.0: Thực thi an toàn với thư viện Luau và trích xuất luồng local.")
+                    extraNotes.append("Lua 5.1 Sandbox (\(mode.rawValue)): Chạy giả lập và trích xuất luồng local thành công.")
                     combined += cleanedSandbox + "\n"
                 } else if isLuauOnlySyntax {
-                    extraNotes.append("Script dùng cú pháp Luau nâng cao — chuyển sang bộ phân tích & tách hằng số UTF-8.")
+                    extraNotes.append("File dùng cú pháp Luau sâu (như buffer/type annotation) — đã gộp chuỗi & tách dòng tĩnh.")
                     combined += cleanedSandbox + "\n"
                 } else {
-                    extraNotes.append("Lua 5.1 Sandbox dừng ở ngưỡng 10 giây — đã giữ lại toàn bộ dữ liệu bắt được.")
+                    extraNotes.append("Lua 5.1 Sandbox dừng ở ngưỡng \(sandboxTimeMs / 1000)s — đã giữ lại dữ liệu bắt được.")
                     combined += cleanedSandbox + "\n"
                 }
 
                 if report.obfuscatorName.contains("MoonSec") {
                     let bindings = extractMoonSecEnvBindings(current)
                     if !bindings.isEmpty {
-                        extraNotes.append("MoonSec V3: Khôi phục \(bindings.count) hàm môi trường local từ bảng byte & cipher.")
+                        extraNotes.append("MoonSec V3: Khôi phục \(bindings.count) khai báo local môi trường.")
                         combined += "\n-- ==========================================================\n"
                         combined += "-- [5] KHAI BÁO LOCAL MÔI TRƯỜNG (MOONSEC V3)\n"
                         combined += "-- ==========================================================\n"
@@ -390,31 +426,43 @@ enum ObfuscatedLoadstringEngine {
                         }
                     }
 
-                    // Chỉ trích thêm khối UTF-8 tĩnh cho các chuỗi chưa có trong kết quả Sandbox (tránh trùng lặp)
-                    let payloadResult = decodeFullMoonSecUTF8Constants(current)
-                    let existingText = cleanedSandbox
-                    let uniqueExtra = payloadResult.constants.filter { !existingText.contains("\"\(escapeForLuaDoubleQuote($0))\"") }
+                    let payloadResult = decodeFullMoonSecUTF8Constants(
+                        current,
+                        maxStrings: mode == .deep ? 1200 : 400
+                    )
+                    let uniqueExtra = payloadResult.constants.filter {
+                        !cleanedSandbox.contains("\"\(escapeForLuaDoubleQuote($0))\"")
+                    }
                     if !uniqueExtra.isEmpty {
-                        extraNotes.append("MoonSec V3 UTF-8: Giải mã trọn khối payload (h mod 256 = \(payloadResult.key)), bổ sung \(uniqueExtra.count) chuỗi có dấu tiếng Việt.")
+                        extraNotes.append("MoonSec V3 UTF-8: Giải mã khối payload (h mod 256 = \(payloadResult.key)), tách \(uniqueExtra.count) chuỗi.")
                         combined += formatCategorizedLocalConstants(uniqueExtra)
                     }
-                } else if isLuauOnlySyntax {
-                    let previewDecoded = decodeSafeEscapedLiteralsInPlace(String(current.prefix(30_000)))
+                } else {
+                    // Với các VM khác (VxezeStudio / Luau Buffer VM / Custom): hiển thị bản đã gộp chuỗi + tách dòng sạch
                     combined += "\n-- ==========================================================\n"
-                    combined += "-- PHẦN ĐẦU MÃ NGUỒN (ĐÃ GIẢI MÃ CHUỖI ASCII TẠI CHỖ)\n"
+                    combined += "-- MÃ NGUỒN ĐÃ GỘP CHUỖI \"..\", GIẢI MÃ ASCII & TÁCH DÒNG\n"
                     combined += "-- ==========================================================\n"
-                    combined += beautifyLuau(previewDecoded)
+                    combined += beautifyLuau(staticSample)
+                    if current.count > staticLimit {
+                        combined += "\n\n-- ... (Còn \(current.count - staticLimit) ký tự phía sau — tắt Tách dòng để lấy bản thô 100%) ..."
+                    }
+                    extraNotes.append("Đã làm sạch: gộp chuỗi \"..\", giải mã string.char & tách dòng thông minh theo từ khóa.")
                 }
 
-                let runtimeURLs = uniqueMatches(pattern: #"https?://[^\s"'<>)\]]+"#, in: combined)
-                let locals = extractLocalDeclarations(in: String(combined.prefix(100_000)))
-                return (combined, extraNotes, locals, runtimeURLs)
+                let allRuntimeURLs = uniqueMatches(pattern: #"https?://[^\s"'<>)\]]+"#, in: combined)
+                let locals = extractLocalDeclarations(in: String(combined.prefix(120_000)))
+                return (combined, extraNotes, locals, allRuntimeURLs)
             }.value
 
         steps.append(contentsOf: deepOutput.extraSteps)
 
         if !deepOutput.runtimeURLs.isEmpty {
             let mergedURLs = uniqueOrdered(report.hiddenURLs + deepOutput.runtimeURLs)
+            var mergedWarnings = report.warnings
+            if mergedURLs.contains(where: { $0.contains("vxezestudio") || $0.contains("/signal") || $0.contains("webhook") })
+                && !mergedWarnings.contains(where: { $0.contains("tín hiệu") }) {
+                mergedWarnings.append("Phát hiện đường dẫn gửi tín hiệu/telemetry ẩn bên trong script (\(mergedURLs.first ?? "")).")
+            }
             report = ObfuscationReport(
                 obfuscatorName: report.obfuscatorName,
                 isVMObfuscated: report.isVMObfuscated,
@@ -423,7 +471,7 @@ enum ObfuscatedLoadstringEngine {
                 isMobileFriendly: report.isMobileFriendly,
                 mobileAssessment: report.mobileAssessment,
                 hiddenURLs: mergedURLs,
-                warnings: report.warnings
+                warnings: mergedWarnings
             )
         }
 
@@ -440,13 +488,73 @@ enum ObfuscatedLoadstringEngine {
         )
     }
 
-    // MARK: - Universal Smart Fetcher (Multi-UA Fallback + HTML Unpacker)
+    // MARK: - Static Cleaner (String Folding + string.char + Escape Decode)
+
+    static func staticCleanLuau(_ code: String, decodeCharCalls: Bool) -> String {
+        var cleaned = decodeSafeEscapedLiteralsInPlace(code)
+        cleaned = foldStringConcatenations(cleaned)
+        if decodeCharCalls {
+            cleaned = decodeStringCharLiterals(cleaned)
+            cleaned = foldStringConcatenations(cleaned)
+        }
+        return cleaned
+    }
+
+    /// Gộp các chuỗi bị băm nhỏ bằng toán tử nối "a".."b".."c" -> "abc"
+    static func foldStringConcatenations(_ code: String) -> String {
+        guard code.count <= 300_000 else { return code }
+        var s = code
+        guard let dqRegex = try? NSRegularExpression(
+            pattern: ##""([^"\\\r\n]*)"\s*\.\.\s*"([^"\\\r\n]*)""##,
+            options: []
+        ), let sqRegex = try? NSRegularExpression(
+            pattern: ##"'([^'\\\r\n]*)'\s*\.\.\s*'([^'\\\r\n]*)'"##,
+            options: []
+        ) else {
+            return s
+        }
+
+        for _ in 0..<12 {
+            let before = s
+            s = dqRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "\"$1$2\"")
+            s = sqRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "'$1$2'")
+            if s == before { break }
+        }
+        return s
+    }
+
+    /// Giải mã các lời gọi hằng string.char(116,97,98,108,101) -> "table"
+    static func decodeStringCharLiterals(_ code: String) -> String {
+        guard code.count <= 300_000 else { return code }
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\bstring\s*\.\s*char\s*\(\s*(\d+(?:\s*,\s*\d+){2,})\s*\)"#,
+            options: []
+        ) else {
+            return code
+        }
+
+        let nsText = NSMutableString(string: code)
+        let matches = regex.matches(in: code, range: NSRange(location: 0, length: nsText.length))
+        for m in matches.reversed() {
+            let numsStr = nsText.substring(with: m.range(at: 1))
+            let bytes = numsStr.split(separator: ",").compactMap {
+                UInt8($0.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            guard bytes.count >= 3,
+                  bytes.allSatisfy({ $0 >= 32 && $0 <= 126 && $0 != 34 && $0 != 92 }),
+                  let plain = String(bytes: bytes, encoding: .ascii) else {
+                continue
+            }
+            nsText.replaceCharacters(in: m.range, with: "\"\(plain)\"")
+        }
+        return nsText as String
+    }
+
+    // MARK: - Universal Smart Fetcher
 
     static func fetchSource(from urlString: String, config: PrivateFetchConfig) async throws -> String {
         let normalizedString = normalizeToRawURL(urlString)
-        guard let url = URL(string: normalizedString) else {
-            throw URLError(.badURL)
-        }
+        guard let url = URL(string: normalizedString) else { throw URLError(.badURL) }
 
         let primaryUA = config.userAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "Roblox/WinInet"
@@ -471,20 +579,16 @@ enum ObfuscatedLoadstringEngine {
 
             if (200...299).contains(statusCode) && !looksLikeCloudflareChallenge(text) {
                 if looksLikeHTMLDocument(text) {
-                    if let extractedFromHTML = extractScriptFromHTML(text) {
-                        return extractedFromHTML
-                    }
-                    // Nếu là HTML nhưng còn UA khác (ví dụ một số host trả HTML cho Browser nhưng trả Lua cho Roblox/WinInet)
+                    if let extractedFromHTML = extractScriptFromHTML(text) { return extractedFromHTML }
                     if attempt < fallbackUAs.count - 1 { continue }
                     throw NSError(
                         domain: "UniversalFetch",
                         code: 415,
-                        userInfo: [NSLocalizedDescriptionKey: "Link này trả về trang web HTML (không phải file .lua raw) và không tìm thấy đoạn loadstring nào bên trong. Hãy lấy link Raw hoặc dán trực tiếp nội dung script."]
+                        userInfo: [NSLocalizedDescriptionKey: "Link trả về trang HTML và không thấy loadstring bên trong. Hãy lấy link Raw hoặc dán trực tiếp mã script."]
                     )
                 }
                 return text
             }
-
             if !isBlockedOrChallenge { break }
         }
 
@@ -492,24 +596,23 @@ enum ObfuscatedLoadstringEngine {
             throw NSError(
                 domain: "UniversalFetch",
                 code: 403,
-                userInfo: [NSLocalizedDescriptionKey: "Máy chủ bật tường lửa Cloudflare / xác minh trình duyệt (hoặc Key System), chặn tải trực tiếp từ app. Hãy mở link bằng Safari để copy script rồi dán vào app."]
+                userInfo: [NSLocalizedDescriptionKey: "Máy chủ bật tường lửa Cloudflare / Key System, chặn tải trực tiếp. Hãy mở link bằng Safari để copy script rồi dán vào app."]
             )
         }
         if lastStatusCode == 401 || lastStatusCode == 403 {
             throw NSError(
                 domain: "UniversalFetch",
                 code: lastStatusCode,
-                userInfo: [NSLocalizedDescriptionKey: "Lỗi \(lastStatusCode): Nguồn bị khóa quyền truy cập. Nếu là GitHub Private, hãy nhập Token ở tab Private Auth."]
+                userInfo: [NSLocalizedDescriptionKey: "Lỗi \(lastStatusCode): Nguồn bị khóa quyền truy cập. Nếu là GitHub Private, nhập Token ở tab Private Auth."]
             )
         }
         if lastStatusCode == 404 {
             throw NSError(
                 domain: "UniversalFetch",
                 code: 404,
-                userInfo: [NSLocalizedDescriptionKey: "Lỗi 404: Link đã chết hoặc file bị xóa (nếu là Repo Private, kiểm tra lại GitHub Token)."]
+                userInfo: [NSLocalizedDescriptionKey: "Lỗi 404: Link đã chết hoặc file bị xóa."]
             )
         }
-
         throw NSError(
             domain: "UniversalFetch",
             code: lastStatusCode,
@@ -544,9 +647,7 @@ enum ObfuscatedLoadstringEngine {
 
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 200
-        let text = String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .isoLatin1)
-            ?? ""
+        let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
         return (text, status)
     }
 
@@ -565,16 +666,12 @@ enum ObfuscatedLoadstringEngine {
 
     private static func extractScriptFromHTML(_ html: String) -> String? {
         let decoded = unescapeHTMLEntities(html)
-
-        // 1. Ưu tiên bắt đoạn loadstring(game:HttpGet(...))() nhúng trên trang (ScriptBlox, Rscripts, blog...)
         if let ls = firstFullMatch(
             pattern: #"loadstring\s*\(\s*game\s*:\s*HttpGet(?:Async)?\s*\(\s*["']https?://[^"']+["'][^)]*\)\s*\)\s*\(\s*\)"#,
             in: decoded
         ) {
             return ls
         }
-
-        // 2. Thử lấy nội dung trong <textarea>, <pre>, <code> có chứa cú pháp Lua
         let tagPatterns = [
             #"<textarea[^>]*>([\s\S]+?)</textarea>"#,
             #"<pre[^>]*><code[^>]*>([\s\S]+?)</code></pre>"#,
@@ -583,8 +680,7 @@ enum ObfuscatedLoadstringEngine {
         for pat in tagPatterns {
             if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
                 let ns = decoded as NSString
-                for m in regex.matches(in: decoded, range: NSRange(location: 0, length: ns.length)) {
-                    guard m.numberOfRanges > 1 else { continue }
+                for m in regex.matches(in: decoded, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges > 1 {
                     let candidate = stripHTMLTags(ns.substring(with: m.range(at: 1)))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     if candidate.count >= 16,
@@ -612,7 +708,7 @@ enum ObfuscatedLoadstringEngine {
         s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
     }
 
-    // MARK: - Sandbox Runner + Luau Preprocessor
+    // MARK: - Sandbox Runner + Luau-to-Lua5.1 Preprocessor
 
     private static func runSandboxWithLuauFallback(_ code: String, maxInstructions: Int32, maxTimeMs: Int32) -> String {
         var result = runLuaSandbox(code, maxInstructions: maxInstructions, maxTimeMs: maxTimeMs)
@@ -638,12 +734,11 @@ enum ObfuscatedLoadstringEngine {
         }
     }
 
-    /// Tiền xử lý cú pháp Luau cơ bản (1_000_000, 0b1010, +=, -=, *=, /=, ..=) sang Lua 5.1
+    /// Chuyển cú pháp Luau (1_000, 0b1010, +=, -=, và biểu thức "= if ... then ... else ...") sang Lua 5.1
     private static func transpileBasicLuauToLua51(_ code: String) -> String {
         guard code.count <= 1_500_000 else { return code }
         var s = code
 
-        // Bỏ dấu gạch dưới ngăn cách số kiểu Luau: 1_000_000 -> 1000000
         if let numRegex = try? NSRegularExpression(pattern: #"\b(\d+)_(\d+)\b"#, options: []) {
             for _ in 0..<4 {
                 let next = numRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1$2")
@@ -652,19 +747,28 @@ enum ObfuscatedLoadstringEngine {
             }
         }
 
-        // Chuyển số nhị phân Luau 0b1010 -> số thập phân
         if let binRegex = try? NSRegularExpression(pattern: #"\b0[bB]([01]+)\b"#, options: []) {
             let ns = NSMutableString(string: s)
             for m in binRegex.matches(in: s, range: NSRange(location: 0, length: ns.length)).reversed() {
-                let bits = ns.substring(with: m.range(at: 1))
-                if let val = UInt64(bits, radix: 2) {
+                if let val = UInt64(ns.substring(with: m.range(at: 1)), radix: 2) {
                     ns.replaceCharacters(in: m.range, with: String(val))
                 }
             }
             s = ns as String
         }
 
-        // Toán tử gán ghép +=, -=, *=, /=, ..=
+        // Chuyển biểu thức nội tuyến Luau: "= if A then B else C" -> "= (function() if A then return B else return C end end)()"
+        if let ifExprRegex = try? NSRegularExpression(
+            pattern: #"(=\s*)if\s+([^\r\n;]+?)\s+then\s+([^\r\n;]+?)\s+else\s+([^\r\n;]+?)(?=\s+(?:local|if|for|while|return|end|elseif|else|function)\b|[;\r\n]|$)"#,
+            options: []
+        ) {
+            s = ifExprRegex.stringByReplacingMatches(
+                in: s,
+                range: NSRange(s.startIndex..., in: s),
+                withTemplate: "$1(function() if $2 then return $3 else return $4 end end)()"
+            )
+        }
+
         let replacements: [(String, String)] = [
             (#"\b([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?)\s*\+=\s*"#, "$1 = $1 + "),
             (#"\b([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?)\s*-=\s*"#, "$1 = $1 - "),
@@ -690,11 +794,9 @@ enum ObfuscatedLoadstringEngine {
 
     private static func extractMarkedURLs(in text: String) -> [String] {
         var urls: [String] = []
-        for line in text.components(separatedBy: .newlines) {
-            if line.hasPrefix("-- <<<RBX_URL>>>") {
-                let u = String(line.dropFirst("-- <<<RBX_URL>>>".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !u.isEmpty { urls.append(u) }
-            }
+        for line in text.components(separatedBy: .newlines) where line.hasPrefix("-- <<<RBX_URL>>>") {
+            let u = String(line.dropFirst("-- <<<RBX_URL>>>".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !u.isEmpty { urls.append(u) }
         }
         return uniqueOrdered(urls)
     }
@@ -705,8 +807,9 @@ enum ObfuscatedLoadstringEngine {
            let eRange = cleaned.range(of: "-- <<<RBX_UNPACKED_END>>>", range: sRange.upperBound..<cleaned.endIndex) {
             cleaned.removeSubrange(sRange.lowerBound..<eRange.upperBound)
         }
-        let lines = cleaned.components(separatedBy: .newlines).filter { !$0.hasPrefix("-- <<<RBX_URL>>>") }
-        return lines.joined(separator: "\n")
+        return cleaned.components(separatedBy: .newlines)
+            .filter { !$0.hasPrefix("-- <<<RBX_URL>>>") }
+            .joined(separator: "\n")
     }
 
     // MARK: - Payload Analyzer
@@ -718,10 +821,13 @@ enum ObfuscatedLoadstringEngine {
         let digest = SHA256.hash(data: Data(rawCode.utf8))
         let sha256Short = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
 
+        let foldedPreview = foldStringConcatenations(decodeSafeEscapedLiteralsInPlace(String(rawCode.prefix(40_000))))
+
         let vmSignatures: [(String, String)] = [
             ("MoonSec V3", #"MoonSec|moonsec"#),
             ("Luarmor Loader / VM", #"luarmor\.net|LRM_|superflow_bytecode"#),
             ("Luraph Obfuscator", #"LPH_|LPH\?|luraph|This file was protected using Luraph"#),
+            ("VxezeStudio / Luau Buffer VM", #"vxezestudio|offline-obf|_VKs\s*=\s*getfenv"#),
             ("Prometheus Obfuscator", #"Prometheus"#),
             ("IronBrew / PSU VM", #"IronBrew|PSU_MAX"#)
         ]
@@ -729,7 +835,7 @@ enum ObfuscatedLoadstringEngine {
         var detectedName = "Luau thuần (dạng local đọc được)"
         var isVM = false
         for (name, regex) in vmSignatures {
-            if rawCode.range(of: regex, options: [.regularExpression, .caseInsensitive]) != nil {
+            if foldedPreview.range(of: regex, options: [.regularExpression, .caseInsensitive]) != nil {
                 detectedName = name
                 isVM = true
                 break
@@ -753,17 +859,19 @@ enum ObfuscatedLoadstringEngine {
         }
 
         if isVM {
-            warnings.append("Phát hiện \(detectedName). Đã chạy Lua 5.1 Sandbox v3.0 + UTF-8 để lọc local; tắt công tắc Tách dòng để lấy bản thô nguyên gốc.")
+            warnings.append("Phát hiện \(detectedName). Chọn chế độ Kĩ lưỡng/Chuyên sâu để gộp chuỗi, tách dòng & soi URL ẩn.")
         }
 
-        let inPlacePreview = decodeSafeEscapedLiteralsInPlace(String(rawCode.prefix(50_000)))
-        let hiddenURLs = uniqueMatches(pattern: #"https?://[^\s"'<>)\]]+"#, in: inPlacePreview)
+        let hiddenURLs = uniqueMatches(pattern: #"https?://[^\s"'<>)\]]+"#, in: foldedPreview)
 
-        if inPlacePreview.range(of: #"discord(app)?\.com/api/webhooks"#, options: [.regularExpression, .caseInsensitive]) != nil {
+        if foldedPreview.range(of: #"discord(app)?\.com/api/webhooks"#, options: [.regularExpression, .caseInsensitive]) != nil {
             warnings.append("Phát hiện Discord Webhook bên trong mã nguồn.")
         }
+        if foldedPreview.range(of: #"offline-obf/signal|vxezestudio"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            warnings.append("Script có cơ chế chống hook (Anti-Tamper) và gửi tín hiệu ra ngoài khi kiểm tra môi trường.")
+        }
 
-        let usesPCOnly = inPlacePreview.range(
+        let usesPCOnly = foldedPreview.range(
             of: #"\b(mouse1click|mouse1press|mouse2click|keypress|keyrelease|rconsoleprint)\b"#,
             options: .regularExpression
         ) != nil
@@ -773,7 +881,7 @@ enum ObfuscatedLoadstringEngine {
 
         let assessment = usesPCOnly
             ? "Cảnh báo: Có hàm chỉ dành cho PC"
-            : (isVM ? "Đã lọc Sandbox v3.0 + UTF-8 (\(detectedName))" : "Luau local sạch, sẵn sàng dùng trên Mobile")
+            : (isVM ? "Đã lọc & tách cấu trúc (\(detectedName))" : "Luau local sạch, sẵn sàng dùng trên Mobile")
 
         return ObfuscationReport(
             obfuscatorName: detectedName,
@@ -808,7 +916,7 @@ enum ObfuscatedLoadstringEngine {
 
     // MARK: - MoonSec V3 Full UTF-8 Decoder
 
-    private static func decodeFullMoonSecUTF8Constants(_ code: String) -> (key: Int, constants: [String]) {
+    private static func decodeFullMoonSecUTF8Constants(_ code: String, maxStrings: Int) -> (key: Int, constants: [String]) {
         guard let bigPayload = findLargestMoonSecCipherString(in: code) else { return (0, []) }
         let encodedSample = unescapeLuaStringToBytes(String(bigPayload.prefix(16_000)))
         guard encodedSample.count >= 64 else { return (0, []) }
@@ -829,7 +937,7 @@ enum ObfuscatedLoadstringEngine {
         guard let decodedFull = decodeMoonSecCipher(key: winningKey, encodedBytes: encodedFull) else {
             return (winningKey, [])
         }
-        return (winningKey, extractUTF8Constants(from: decodedFull, limit: 1000))
+        return (winningKey, extractUTF8Constants(from: decodedFull, limit: maxStrings))
     }
 
     private static func formatCategorizedLocalConstants(_ constants: [String]) -> String {
@@ -1158,7 +1266,7 @@ enum ObfuscatedLoadstringEngine {
             .replacingOccurrences(of: "\r", with: "\\r")
     }
 
-    // MARK: - Strict Wrapper Unwrappers & Safe Beautifier
+    // MARK: - Strict Wrapper Unwrappers & Smart Keyword-Aware Beautifier
 
     static func unwrapStrictInlineLoadstring(from text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1252,28 +1360,37 @@ enum ObfuscatedLoadstringEngine {
         return bytes
     }
 
-    /// Định dạng sạch Luau an toàn (không làm hỏng chuỗi [[...]] hay comment --[[...]])
+    /// Định dạng & tách dòng thông minh theo từ khóa Lua (xử lý tốt cả file dùng Tab không có dấu `;`)
     static func beautifyLuau(_ code: String) -> String {
         let normalized = code.replacingOccurrences(of: "\r\n", with: "\n")
-        var result = ""
-        result.reserveCapacity(normalized.count + 256)
+        let chars = Array(normalized)
+        var out = ""
+        out.reserveCapacity(chars.count + 1024)
 
         var inSingle = false
         var inDouble = false
         var inLineComment = false
         var inBlockString = false
         var escaped = false
+        var lastSignificantChar: Character = "\n"
 
-        let chars = Array(normalized)
+        func isIdentChar(_ c: Character) -> Bool {
+            c.isLetter || c.isNumber || c == "_"
+        }
+
+        let breakBefore: Set<String> = ["local", "for", "while", "repeat", "elseif", "else", "end", "until", "return"]
+        let breakAfter: Set<String> = ["then", "do", "repeat"]
+
         var i = 0
         while i < chars.count {
             let c = chars[i]
 
             if inBlockString {
-                result.append(c)
+                out.append(c)
                 if c == "]" && i + 1 < chars.count && chars[i + 1] == "]" {
-                    result.append("]")
+                    out.append("]")
                     inBlockString = false
+                    lastSignificantChar = "]"
                     i += 2
                     continue
                 }
@@ -1282,68 +1399,118 @@ enum ObfuscatedLoadstringEngine {
             }
 
             if inLineComment {
-                result.append(c)
-                if c == "\n" { inLineComment = false }
+                out.append(c)
+                if c == "\n" {
+                    inLineComment = false
+                    lastSignificantChar = "\n"
+                }
                 i += 1
                 continue
             }
 
             if inDouble {
-                result.append(c)
+                out.append(c)
                 if escaped { escaped = false }
                 else if c == "\\" { escaped = true }
-                else if c == "\"" { inDouble = false }
+                else if c == "\"" { inDouble = false; lastSignificantChar = "\"" }
                 i += 1
                 continue
             }
 
             if inSingle {
-                result.append(c)
+                out.append(c)
                 if escaped { escaped = false }
                 else if c == "\\" { escaped = true }
-                else if c == "'" { inSingle = false }
+                else if c == "'" { inSingle = false; lastSignificantChar = "'" }
                 i += 1
                 continue
             }
 
-            // Nhận diện comment --[[...]] hoặc --...
             if c == "-" && i + 1 < chars.count && chars[i + 1] == "-" {
                 if i + 3 < chars.count && chars[i + 2] == "[" && chars[i + 3] == "[" {
-                    result.append("--[[")
+                    out.append("--[[")
                     inBlockString = true
                     i += 4
                     continue
                 }
                 inLineComment = true
-                result.append("--")
+                out.append("--")
                 i += 2
                 continue
             }
 
-            // Nhận diện chuỗi dài [[...]]
             if c == "[" && i + 1 < chars.count && chars[i + 1] == "[" {
-                result.append("[[")
+                out.append("[[")
                 inBlockString = true
                 i += 2
                 continue
             }
 
             if c == "\"" {
-                inDouble = true; escaped = false; result.append(c)
-            } else if c == "'" {
-                inSingle = true; escaped = false; result.append(c)
-            } else if c == ";" {
-                result.append("\n")
-            } else {
-                result.append(c)
+                inDouble = true; escaped = false; out.append(c); i += 1; continue
             }
+            if c == "'" {
+                inSingle = true; escaped = false; out.append(c); i += 1; continue
+            }
+
+            // Đổi Tab thành khoảng trắng chuẩn và gộp khoảng trắng thừa
+            if c == "\t" || c == " " {
+                if let last = out.last, last != " " && last != "\n" {
+                    out.append(" ")
+                }
+                i += 1
+                continue
+            }
+
+            if c == ";" {
+                out.append("\n")
+                lastSignificantChar = "\n"
+                i += 1
+                continue
+            }
+
+            // Nhận diện từ khóa Lua để tách dòng khi file không có dấu `;`
+            if c.isLetter || c == "_" {
+                var j = i
+                while j < chars.count && isIdentChar(chars[j]) { j += 1 }
+                let word = String(chars[i..<j])
+
+                // Tránh tách dòng nếu "if" đứng sau "=" (biểu thức Luau) hoặc "else" nằm trong biểu thức ngắn
+                let shouldBreakBefore: Bool
+                if word == "if" {
+                    shouldBreakBefore = lastSignificantChar != "=" && lastSignificantChar != "\n" && lastSignificantChar != "("
+                } else {
+                    shouldBreakBefore = breakBefore.contains(word) && lastSignificantChar != "\n"
+                }
+
+                if shouldBreakBefore {
+                    out.append("\n")
+                }
+
+                out.append(word)
+
+                if breakAfter.contains(word) && lastSignificantChar != "=" {
+                    out.append("\n")
+                    lastSignificantChar = "\n"
+                } else {
+                    lastSignificantChar = word.last ?? c
+                }
+
+                i = j
+                continue
+            }
+
+            out.append(c)
+            if c == "\n" { lastSignificantChar = "\n" }
+            else { lastSignificantChar = c }
             i += 1
         }
 
-        let lines = result.components(separatedBy: .newlines)
+        // Thụt lề chuẩn theo khối lệnh
+        let lines = out.components(separatedBy: .newlines)
         var indent = 0
-        var out: [String] = []
-        out.reserveCapacity(lines.count)
+        var formatted: [String] = []
+        formatted.reserveCapacity(lines.count)
 
         for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -1358,19 +1525,19 @@ enum ObfuscatedLoadstringEngine {
                 indent = max(0, indent - 1)
             }
 
-            out.append(String(repeating: "    ", count: indent) + line)
+            formatted.append(String(repeating: "    ", count: indent) + line)
 
-            let isCommentLine = line.hasPrefix("--")
-            if !isCommentLine {
-                let opensBlock = (line.range(of: #"\b(function|then|do|repeat)\b"#, options: .regularExpression) != nil
-                    && line.range(of: #"\bend\b"#, options: .regularExpression) == nil)
-                    || line.hasSuffix("{")
-                if opensBlock {
+            if !line.hasPrefix("--") {
+                let hasOpenKeyword = line.range(of: #"\b(function|then|do|repeat)\b"#, options: .regularExpression) != nil
+                let hasInlineEnd = line.range(of: #"\bend\b"#, options: .regularExpression) != nil
+                let isElseLine = line == "else" || line.hasPrefix("else ")
+                if (hasOpenKeyword && !hasInlineEnd) || isElseLine || line.hasSuffix("{") {
                     indent += 1
                 }
             }
         }
-        return out.joined(separator: "\n")
+
+        return formatted.joined(separator: "\n")
     }
 
     private static func extractLocalDeclarations(in code: String) -> [String] {
