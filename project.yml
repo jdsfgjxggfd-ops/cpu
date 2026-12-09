@@ -9,17 +9,24 @@ targets:
     type: application
     platform: iOS
     sources:
-      - Sources
+      - path: Sources
+      - path: Vendor/LuaCore
+        compilerFlags:
+          - "-w"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.robloxprivate.loadstring
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.1.0"
+        CURRENT_PROJECT_VERSION: "2"
         SDKROOT: iphoneos
         SUPPORTED_PLATFORMS: iphoneos
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/LuaSandboxBridge.h
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Vendor/LuaCore"
+        OTHER_CFLAGS: "-w"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: RBX Private
         INFOPLIST_KEY_NSFaceIDUsageDescription: "Xác thực Face ID để mở khóa kho script loadstring riêng tư."
