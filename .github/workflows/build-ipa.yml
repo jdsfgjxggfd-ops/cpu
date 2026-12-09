@@ -24,6 +24,23 @@ jobs:
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
 
+      - name: Tải nhân Lua 5.1.5 cho Sandbox giải mã
+        run: |
+          curl -fsSL https://www.lua.org/ftp/lua-5.1.5.tar.gz -o lua.tar.gz
+          tar -xzf lua.tar.gz
+          rm -rf Vendor/LuaCore
+          mkdir -p Vendor/LuaCore
+          cp lua-5.1.5/src/*.c lua-5.1.5/src/*.h Vendor/LuaCore/
+          rm -f Vendor/LuaCore/lua.c \
+                Vendor/LuaCore/luac.c \
+                Vendor/LuaCore/loslib.c \
+                Vendor/LuaCore/liolib.c \
+                Vendor/LuaCore/loadlib.c \
+                Vendor/LuaCore/linit.c \
+                Vendor/LuaCore/print.c
+          rm -rf lua.tar.gz lua-5.1.5
+          ls -la Vendor/LuaCore
+
       - name: Cài XcodeGen nhanh
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -74,5 +91,5 @@ jobs:
           gh release create "$TAG" RobloxPrivateLoadstring.ipa \
             --target "${{ github.sha }}" \
             --title "RBX Local IPA ($TAG)" \
-            --notes "Bản build tự động iOS 26 - tải thẳng file .ipa bên dưới." \
+            --notes "Bản build iOS 26 tích hợp nhân Sandbox Lua 5.1.5 giải mã sâu." \
             --latest
