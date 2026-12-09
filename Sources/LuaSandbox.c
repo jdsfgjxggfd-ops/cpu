@@ -13,7 +13,7 @@ const char *run_lua_sandbox_deobfuscator(const char *script_utf8, int32_t max_in
 void free_lua_sandbox_result(const char *ptr);
 
 #define CONST_HASH_BUCKETS 16384
-#define MAX_CAPTURED_CONSTS 1200
+#define MAX_CAPTURED_CONSTS 1000
 #define MAX_CONST_LEN 240
 
 typedef struct {
@@ -90,29 +90,24 @@ static uint32_t fnv1a(const char *s, size_t n) {
     return h == 0 ? 1u : h;
 }
 
-static int is_valid_printable_utf8(const char *s, size_t n, size_t *out_letters) {
-    size_t i = 0;
-    size_t letters = 0;
-    size_t chars = 0;
-    size_t good = 0;
-
+static int is_valid_printable_utf8(const char *s, size_t n) {
+    size_t i = 0, letters = 0, chars = 0, good = 0;
     while (i < n) {
         unsigned char c = (unsigned char)s[i];
         if (c < 32 || c == 127) return 0;
         if (c < 0x80) {
             chars++;
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-                letters++;
-                good++;
+                letters++; good++;
             } else if ((c >= '0' && c <= '9') || c == ' ' || c == '_' || c == '.'
-                       || c == '/' || c == ':' || c == '-' || c == '|' || c == '$' || c == ',') {
+                       || c == '/' || c == ':' || c == '-' || c == '|' || c == '$'
+                       || c == ',' || c == '?' || c == '=' || c == '&') {
                 good++;
             }
             i += 1;
         } else if ((c & 0xE0) == 0xC0) {
             if (i + 1 >= n || c < 0xC2) return 0;
-            unsigned char c1 = (unsigned char)s[i + 1];
-            if ((c1 & 0xC0) != 0x80) return 0;
+            if (((unsigned char)s[i + 1] & 0xC0) != 0x80) return 0;
             chars++; letters++; good++;
             i += 2;
         } else if ((c & 0xF0) == 0xE0) {
@@ -125,27 +120,24 @@ static int is_valid_printable_utf8(const char *s, size_t n, size_t *out_letters)
             i += 3;
         } else if ((c & 0xF8) == 0xF0) {
             if (i + 3 >= n || c > 0xF4) return 0;
-            unsigned char c1 = (unsigned char)s[i + 1];
-            unsigned char c2 = (unsigned char)s[i + 2];
-            unsigned char c3 = (unsigned char)s[i + 3];
-            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) return 0;
+            if (((unsigned char)s[i + 1] & 0xC0) != 0x80 ||
+                ((unsigned char)s[i + 2] & 0xC0) != 0x80 ||
+                ((unsigned char)s[i + 3] & 0xC0) != 0x80) return 0;
             chars++; good++;
             i += 4;
         } else {
             return 0;
         }
     }
-
-    if (chars < 3 || letters < 3) return 0;
-    if (good * 100 < chars * 75) return 0;
-    if (out_letters) *out_letters = letters;
+    if (chars < 4 || letters < 3) return 0;
+    if (good * 100 < chars * 80) return 0;
     return 1;
 }
 
 static void record_printable_const(SandboxCtx *ctx, const char *s, size_t n) {
     if (!ctx || ctx->const_count >= MAX_CAPTURED_CONSTS) return;
-    if (n < 3 || n > MAX_CONST_LEN) return;
-    if (!is_valid_printable_utf8(s, n, NULL)) return;
+    if (n < 4 || n > MAX_CONST_LEN) return;
+    if (!is_valid_printable_utf8(s, n)) return;
 
     uint32_t h = fnv1a(s, n);
     uint32_t slot = h & (CONST_HASH_BUCKETS - 1);
@@ -198,7 +190,7 @@ static int fast_string_sub(lua_State *L) {
     if (start <= end) {
         size_t out_len = (size_t)(end - start + 1);
         const char *ptr = s + (start - 1);
-        if (out_len >= 3 && out_len <= MAX_CONST_LEN) {
+        if (out_len >= 4 && out_len <= MAX_CONST_LEN) {
             record_printable_const(ctx, ptr, out_len);
         }
         lua_pushlstring(L, ptr, out_len);
@@ -217,7 +209,7 @@ static int fast_table_concat(lua_State *L) {
     if (lua_isstring(L, -1)) {
         size_t out_len = 0;
         const char *res = lua_tolstring(L, -1, &out_len);
-        if (res && out_len >= 3 && out_len <= MAX_CONST_LEN) {
+        if (res && out_len >= 4 && out_len <= MAX_CONST_LEN) {
             record_printable_const(ctx, res, out_len);
         }
     }
@@ -356,7 +348,55 @@ static const luaL_Reg BIT32_LIB[] = {
     {"extract", b32_extract}, {"replace", b32_replace}, {NULL, NULL}
 };
 
+/* Phần 1: Bổ sung đầy đủ hàm chuẩn Luau (table.*, string.split, math.*) để tránh lỗi nil */
 static const char *HARNESS_PART_1 =
+"table.unpack = table.unpack or unpack\n"
+"table.pack = table.pack or function(...) return { n = select('#', ...), ... } end\n"
+"table.find = table.find or function(t, v, init)\n"
+"    if type(t) ~= 'table' then return nil end\n"
+"    for i = (init or 1), #t do if t[i] == v then return i end end\n"
+"    return nil\n"
+"end\n"
+"table.create = table.create or function(n, v)\n"
+"    local t = {}\n"
+"    if v ~= nil then for i = 1, (n or 0) do t[i] = v end end\n"
+"    return t\n"
+"end\n"
+"table.clear = table.clear or function(t)\n"
+"    if type(t) == 'table' then for k in pairs(t) do t[k] = nil end end\n"
+"end\n"
+"table.clone = table.clone or function(t)\n"
+"    if type(t) ~= 'table' then return t end\n"
+"    local c = {} for k, v in pairs(t) do c[k] = v end return c\n"
+"end\n"
+"table.freeze = table.freeze or function(t) return t end\n"
+"table.isfrozen = table.isfrozen or function() return false end\n"
+"table.move = table.move or function(a1, f, e, t, a2)\n"
+"    a2 = a2 or a1\n"
+"    for i = 0, (e - f) do a2[t + i] = a1[f + i] end\n"
+"    return a2\n"
+"end\n"
+"string.split = string.split or function(s, sep)\n"
+"    local res = {}\n"
+"    sep = sep or ','\n"
+"    if sep == '' then\n"
+"        for i = 1, #s do res[i] = s:sub(i, i) end\n"
+"        return res\n"
+"    end\n"
+"    local pos = 1\n"
+"    while true do\n"
+"        local st, en = string.find(s, sep, pos, true)\n"
+"        if not st then table.insert(res, string.sub(s, pos)) break end\n"
+"        table.insert(res, string.sub(s, pos, st - 1))\n"
+"        pos = en + 1\n"
+"    end\n"
+"    return res\n"
+"end\n"
+"math.clamp = math.clamp or function(x, mn, mx) if x < mn then return mn elseif x > mx then return mx else return x end end\n"
+"math.round = math.round or function(x) return math.floor(x + 0.5) end\n"
+"math.sign = math.sign or function(x) if x > 0 then return 1 elseif x < 0 then return -1 else return 0 end end\n"
+"math.noise = math.noise or function() return 0 end\n"
+"\n"
 "local _orig_loadstring = loadstring\n"
 "local _orig_setfenv = setfenv\n"
 "local _orig_pcall = pcall\n"
@@ -376,7 +416,7 @@ static const char *HARNESS_PART_1 =
 "local _instCount, _depth = 0, 0\n"
 "\n"
 "local function addTrace(line)\n"
-"    if #_activeTrace < 350 then _orig_tinsert(_activeTrace, line) end\n"
+"    if #_activeTrace < 320 then _orig_tinsert(_activeTrace, line) end\n"
 "end\n"
 "local function addURL(u)\n"
 "    if _orig_type(u) == 'string' and u:match('^https?://') and not _urlSet[u] then\n"
@@ -422,8 +462,10 @@ static const char *HARNESS_PART_1 =
 "    if _orig_type(fn) == 'function' and #_callbacks < 45 then\n"
 "        _orig_tinsert(_callbacks, { label = label, fn = fn })\n"
 "    end\n"
-"end\n"
-"\n"
+"end\n";
+
+/* Phần 2: Giả lập Roblox Object Tree đầy đủ */
+static const char *HARNESS_PART_2 =
 "local makeNode\n"
 "local function makeMethod(parentPath, methodName)\n"
 "    return function(self, ...)\n"
@@ -442,6 +484,12 @@ static const char *HARNESS_PART_1 =
 "            addURL(a1)\n"
 "            addTrace('local _httpRes = ' .. parentPath .. ':' .. methodName .. '(' .. fmtArgs(...) .. ')')\n"
 "            return 'return setmetatable({}, { __index = function() return function() return {} end end })'\n"
+"        elseif methodName == 'IsLoaded' then\n"
+"            return true\n"
+"        elseif methodName == 'JSONDecode' then\n"
+"            return {}\n"
+"        elseif methodName == 'JSONEncode' then\n"
+"            return '{}'\n"
 "        elseif methodName == 'Connect' or methodName == 'Once' then\n"
 "            registerCallback(parentPath .. ':' .. methodName, a1)\n"
 "            addTrace(parentPath .. ':' .. methodName .. '(function(...) end)')\n"
@@ -475,15 +523,17 @@ static const char *HARNESS_PART_1 =
 "            if k == 'Name' then return path:match('[^%.]+$') or 'Object' end\n"
 "            if k == 'TouchEnabled' then return true end\n"
 "            if k == 'KeyboardEnabled' then return false end\n"
+"            if k == 'X' or k == 'Y' or k == 'Z' or k == 'Magnitude' or k == 'Health' or k == 'MaxHealth' or k == 'WalkSpeed' then return 100 end\n"
 "            if k == 'GetChildren' or k == 'GetDescendants' or k == 'GetPlayers' then\n"
 "                return function() return {} end\n"
 "            elseif k == 'IsA' then\n"
 "                return function() return true end\n"
 "            end\n"
 "            if k == 'GetService' or k == 'FindService' or k == 'HttpGet' or k == 'HttpGetAsync'\n"
+"               or k == 'IsLoaded' or k == 'JSONDecode' or k == 'JSONEncode'\n"
 "               or k == 'WaitForChild' or k == 'FindFirstChild' or k == 'FindFirstChildOfClass'\n"
 "               or k == 'Connect' or k == 'Once' or k == 'FireServer' or k == 'InvokeServer'\n"
-"               or k == 'Destroy' or k == 'Clone' or k == 'Create' or k == 'Play'\n"
+"               or k == 'Destroy' or k == 'Clone' or k == 'Create' or k == 'Play' or k == 'Wait'\n"
 "               or k:match('^Add') or k:match('^Create') or k:match('^Make') or k == 'Notify' then\n"
 "                return makeMethod(path, k)\n"
 "            end\n"
@@ -504,47 +554,46 @@ static const char *HARNESS_PART_1 =
 "    })\n"
 "end\n";
 
-static const char *HARNESS_PART_2 =
+/* Phần 3: Executor ENV đầy đủ + Chạy Target + Xuất Marker cho Swift */
+static const char *HARNESS_PART_3 =
 "local ENV = {}\n"
 "local BASE_KEYS = {}\n"
-"ENV._G = ENV\n"
-"ENV._ENV = ENV\n"
-"ENV.shared = {}\n"
-"ENV.string = string\n"
-"ENV.table = table\n"
-"ENV.math = math\n"
-"ENV.bit32 = bit32\n"
-"ENV.bit = bit32\n"
-"ENV.os = os\n"
-"ENV.coroutine = coroutine\n"
-"ENV.pairs = pairs\n"
-"ENV.ipairs = ipairs\n"
-"ENV.next = next\n"
-"ENV.pcall = pcall\n"
-"ENV.xpcall = xpcall\n"
-"ENV.select = select\n"
-"ENV.unpack = unpack\n"
-"ENV.tonumber = tonumber\n"
-"ENV.tostring = tostring\n"
-"ENV.type = type\n"
+"ENV._G = ENV; ENV._ENV = ENV; ENV.shared = {}\n"
+"ENV.string = string; ENV.table = table; ENV.math = math\n"
+"ENV.bit32 = bit32; ENV.bit = bit32; ENV.os = os; ENV.coroutine = coroutine\n"
+"ENV.pairs = pairs; ENV.ipairs = ipairs; ENV.next = next\n"
+"ENV.pcall = pcall; ENV.xpcall = xpcall; ENV.select = select; ENV.unpack = unpack\n"
+"ENV.tonumber = tonumber; ENV.tostring = tostring; ENV.type = type\n"
 "ENV.typeof = function(v)\n"
 "    if _orig_type(v) == 'table' and _orig_rawget(v, '__rbx_path') then return 'Instance' end\n"
 "    return _orig_type(v)\n"
 "end\n"
-"ENV.rawget = rawget\n"
-"ENV.rawset = rawset\n"
-"ENV.rawequal = rawequal\n"
-"ENV.setmetatable = setmetatable\n"
-"ENV.getmetatable = getmetatable\n"
-"ENV.assert = assert\n"
-"ENV.error = error\n"
+"ENV.rawget = rawget; ENV.rawset = rawset; ENV.rawequal = rawequal\n"
+"ENV.setmetatable = setmetatable; ENV.getmetatable = getmetatable\n"
+"ENV.assert = assert; ENV.error = error\n"
 "ENV.getfenv = function() return ENV end\n"
 "ENV.setfenv = function(fn, e) return fn end\n"
 "ENV.getgenv = function() return ENV end\n"
 "ENV.getrenv = function() return ENV end\n"
 "ENV.getrawmetatable = getmetatable\n"
 "ENV.setreadonly = function() end\n"
+"ENV.make_writeable = function() end\n"
 "ENV.newcclosure = function(f) return f end\n"
+"ENV.cloneref = function(o) return o end\n"
+"ENV.gethui = function() return makeNode('CoreGui') end\n"
+"ENV.getnilinstances = function() return {} end\n"
+"ENV.getinstances = function() return {} end\n"
+"ENV.getconnections = function() return {} end\n"
+"ENV.firesignal = function() end\n"
+"ENV.fireclickdetector = function() end\n"
+"ENV.firetouchinterest = function() end\n"
+"ENV.fireproximityprompt = function() end\n"
+"ENV.sethiddenproperty = function() end\n"
+"ENV.gethiddenproperty = function() return nil end\n"
+"ENV.getcallingscript = function() return makeNode('script') end\n"
+"ENV.isnetworkowner = function() return true end\n"
+"ENV.setfpscap = function() end\n"
+"ENV.queue_on_teleport = function() end\n"
 "ENV.hookfunction = function(a, b) return a end\n"
 "ENV.hookmetamethod = function(a, b, c) return function() end end\n"
 "ENV.checkcaller = function() return true end\n"
@@ -560,8 +609,7 @@ static const char *HARNESS_PART_2 =
 "ENV.readfile = function() return '' end\n"
 "ENV.print = function(...) addTrace('print(' .. fmtArgs(...) .. ')') end\n"
 "ENV.warn = function(...) addTrace('warn(' .. fmtArgs(...) .. ')') end\n"
-"ENV.tick = os.clock\n"
-"ENV.time = os.clock\n"
+"ENV.tick = os.clock; ENV.time = os.clock\n"
 "ENV.wait = function() return 0.016 end\n"
 "ENV.spawn = function(fn) registerCallback('spawn', fn) end\n"
 "ENV.delay = function(_, fn) registerCallback('delay', fn) end\n"
@@ -578,24 +626,17 @@ static const char *HARNESS_PART_2 =
 "    end\n"
 "    return { StatusCode = 200, Success = true, Body = '' }\n"
 "end\n"
-"ENV.request = mockRequest\n"
-"ENV.http_request = mockRequest\n"
+"ENV.request = mockRequest; ENV.http_request = mockRequest\n"
 "ENV.syn = { request = mockRequest, protect_gui = function() end }\n"
 "ENV.http = { request = mockRequest }\n"
-"ENV.game = makeNode('game')\n"
-"ENV.Game = ENV.game\n"
-"ENV.workspace = makeNode('workspace')\n"
-"ENV.Workspace = ENV.workspace\n"
-"ENV.script = makeNode('script')\n"
-"ENV.Enum = makeNode('Enum')\n"
-"ENV.Vector3 = makeNode('Vector3')\n"
-"ENV.Vector2 = makeNode('Vector2')\n"
-"ENV.CFrame = makeNode('CFrame')\n"
-"ENV.Color3 = makeNode('Color3')\n"
-"ENV.UDim = makeNode('UDim')\n"
-"ENV.UDim2 = makeNode('UDim2')\n"
-"ENV.TweenInfo = makeNode('TweenInfo')\n"
-"ENV.Drawing = makeNode('Drawing')\n"
+"ENV.game = makeNode('game'); ENV.Game = ENV.game\n"
+"ENV.workspace = makeNode('workspace'); ENV.Workspace = ENV.workspace\n"
+"ENV.script = makeNode('script'); ENV.Enum = makeNode('Enum')\n"
+"ENV.Vector3 = makeNode('Vector3'); ENV.Vector2 = makeNode('Vector2')\n"
+"ENV.CFrame = makeNode('CFrame'); ENV.Color3 = makeNode('Color3')\n"
+"ENV.UDim = makeNode('UDim'); ENV.UDim2 = makeNode('UDim2')\n"
+"ENV.TweenInfo = makeNode('TweenInfo'); ENV.Drawing = makeNode('Drawing')\n"
+"ENV.BrickColor = makeNode('BrickColor'); ENV.RaycastParams = makeNode('RaycastParams')\n"
 "ENV.Instance = {\n"
 "    new = function(cls, parent)\n"
 "        _instCount = _instCount + 1\n"
@@ -607,7 +648,7 @@ static const char *HARNESS_PART_2 =
 "}\n"
 "ENV.loadstring = function(src, chunkName)\n"
 "    if _orig_type(src) == 'string' and #src > 0 then\n"
-"        if #_loadstrings < 10 then _orig_tinsert(_loadstrings, src) end\n"
+"        if #_loadstrings < 8 then _orig_tinsert(_loadstrings, src) end\n"
 "        if _depth < 4 then\n"
 "            _depth = _depth + 1\n"
 "            local fn = _orig_loadstring(src, chunkName or '@unpacked')\n"
@@ -635,7 +676,6 @@ static const char *HARNESS_PART_2 =
 "    end\n"
 "    _orig_setfenv(fn, ENV)\n"
 "    local ok, runErr = _orig_pcall(fn)\n"
-"\n"
 "    local featureBlocks = {}\n"
 "    for idx, cb in _orig_ipairs(_callbacks) do\n"
 "        local subTrace = {}\n"
@@ -646,7 +686,6 @@ static const char *HARNESS_PART_2 =
 "        end\n"
 "    end\n"
 "    _activeTrace = _trace\n"
-"\n"
 "    local envVars = {}\n"
 "    for k, v in _orig_pairs(ENV) do\n"
 "        if not BASE_KEYS[k] and _orig_type(k) == 'string' and #envVars < 60 then\n"
@@ -655,23 +694,21 @@ static const char *HARNESS_PART_2 =
 "            _orig_tinsert(envVars, 'local ' .. clean .. ' = ' .. fmtVal(v, 0))\n"
 "        end\n"
 "    end\n"
-"\n"
 "    local out = {}\n"
-"    _orig_tinsert(out, '-- [SANDBOX_OK] Status: ' .. (ok and 'Thực thi hoàn tất' or ('Dừng an toàn: ' .. _orig_tostring(runErr))))\n"
+"    _orig_tinsert(out, '-- [SANDBOX_OK] Status: ' .. (ok and 'Hoàn tất an toàn' or ('Dừng an toàn: ' .. _orig_tostring(runErr))))\n"
+"    for _, u in _orig_ipairs(_urls) do\n"
+"        _orig_tinsert(out, '-- <<<RBX_URL>>>' .. u)\n"
+"    end\n"
 "    if #_loadstrings > 0 then\n"
-"        _orig_tinsert(out, '')\n"
-"        _orig_tinsert(out, '-- ==========================================================')\n"
-"        _orig_tinsert(out, '-- [1] MÃ NGUỒN GIẢI MÃ TỪ LOADSTRING ĐỘNG (' .. #_loadstrings .. ' lớp)')\n"
-"        _orig_tinsert(out, '-- ==========================================================')\n"
-"        for i, ls in _orig_ipairs(_loadstrings) do\n"
-"            _orig_tinsert(out, '-- --- Layer #' .. i .. ' (' .. #ls .. ' chars) ---')\n"
-"            _orig_tinsert(out, ls)\n"
-"        end\n"
+"        local deepest = _loadstrings[#_loadstrings]\n"
+"        _orig_tinsert(out, '-- <<<RBX_UNPACKED_START>>>')\n"
+"        _orig_tinsert(out, deepest)\n"
+"        _orig_tinsert(out, '-- <<<RBX_UNPACKED_END>>>')\n"
 "    end\n"
 "    if #_urls > 0 then\n"
 "        _orig_tinsert(out, '')\n"
 "        _orig_tinsert(out, '-- ==========================================================')\n"
-"        _orig_tinsert(out, '-- [2] URL / API ẨN BẮT ĐƯỢC KHI CHẠY (' .. #_urls .. ')')\n"
+"        _orig_tinsert(out, '-- [1] URL / API ẨN BẮT ĐƯỢC KHI CHẠY (' .. #_urls .. ')')\n"
 "        _orig_tinsert(out, '-- ==========================================================')\n"
 "        _orig_tinsert(out, 'local RUNTIME_URLS = {')\n"
 "        for _, u in _orig_ipairs(_urls) do _orig_tinsert(out, '    ' .. escStr(u) .. ',') end\n"
@@ -680,7 +717,7 @@ static const char *HARNESS_PART_2 =
 "    if #_serviceOrder > 0 or #envVars > 0 or #_trace > 0 then\n"
 "        _orig_tinsert(out, '')\n"
 "        _orig_tinsert(out, '-- ==========================================================')\n"
-"        _orig_tinsert(out, '-- [3] KHAI BÁO LOCAL & LUỒNG LỆNH ROBLOX ĐÃ TÁI TẠO')\n"
+"        _orig_tinsert(out, '-- [2] KHAI BÁO LOCAL & LUỒNG LỆNH ROBLOX ĐÃ TÁI TẠO')\n"
 "        _orig_tinsert(out, '-- ==========================================================')\n"
 "        for _, key in _orig_ipairs(_serviceOrder) do _orig_tinsert(out, _services[key]) end\n"
 "        for _, line in _orig_ipairs(envVars) do _orig_tinsert(out, line) end\n"
@@ -690,7 +727,7 @@ static const char *HARNESS_PART_2 =
 "    if #featureBlocks > 0 then\n"
 "        _orig_tinsert(out, '')\n"
 "        _orig_tinsert(out, '-- ==========================================================')\n"
-"        _orig_tinsert(out, '-- [4] HÀM TÍNH NĂNG LOCAL TÁI TẠO TỪ CALLBACK (' .. #featureBlocks .. ')')\n"
+"        _orig_tinsert(out, '-- [3] HÀM TÍNH NĂNG LOCAL TÁI TẠO TỪ CALLBACK (' .. #featureBlocks .. ')')\n"
 "        _orig_tinsert(out, '-- ==========================================================')\n"
 "        for _, blk in _orig_ipairs(featureBlocks) do\n"
 "            _orig_tinsert(out, '-- Callback: ' .. blk.label)\n"
@@ -754,6 +791,7 @@ const char *run_lua_sandbox_deobfuscator(const char *script_utf8, int32_t max_in
     sb_init(&harness);
     sb_append(&harness, HARNESS_PART_1);
     sb_append(&harness, HARNESS_PART_2);
+    sb_append(&harness, HARNESS_PART_3);
 
     if (luaL_loadbuffer(L, harness.data, harness.len, "@harness") != 0 ||
         lua_pcall(L, 0, 0, 0) != 0) {
@@ -814,7 +852,7 @@ const char *run_lua_sandbox_deobfuscator(const char *script_utf8, int32_t max_in
             meta,
             sizeof(meta),
             "\n\n-- ==========================================================\n"
-            "-- [5] CHUỖI & HẰNG SỐ UTF-8 BẮT TRỰC TIẾP TỪ VM (%d chuỗi)\n"
+            "-- [4] CHUỖI & HẰNG SỐ UTF-8 BẮT TRỰC TIẾP TỪ VM (%d chuỗi)\n"
             "-- ==========================================================\n"
             "local VM_DECRYPTED_STRINGS = {\n",
             ctx->const_count
