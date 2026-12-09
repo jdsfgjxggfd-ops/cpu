@@ -5,6 +5,9 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-26
@@ -20,9 +23,8 @@ jobs:
           echo "Chọn Xcode: $XCODE_APP"
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
-          xcodebuild -showsdks | grep iphoneos
 
-      - name: Cài XcodeGen nhanh (tắt Homebrew Auto-Update)
+      - name: Cài XcodeGen nhanh
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -31,7 +33,6 @@ jobs:
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi
-          xcodegen --version
 
       - name: Tạo file Xcode project
         run: xcodegen generate
@@ -65,9 +66,13 @@ jobs:
           zip -qr RobloxPrivateLoadstring.ipa Payload
           ls -lh RobloxPrivateLoadstring.ipa
 
-      - name: Tải file IPA lên Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: RobloxPrivateLoadstring-iOS26-IPA
-          path: RobloxPrivateLoadstring.ipa
-          retention-days: 30
+      - name: Xuất thẳng file .ipa lên GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" RobloxPrivateLoadstring.ipa \
+            --target "${{ github.sha }}" \
+            --title "RBX Local IPA ($TAG)" \
+            --notes "Bản build tự động iOS 26 - tải thẳng file .ipa bên dưới." \
+            --latest
