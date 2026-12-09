@@ -71,8 +71,8 @@ enum ObfuscatedLoadstringEngine {
             )
         }
 
-        let decodedCombined = decodeInlineLayer(from: input) ?? ""
-        let searchCorpus = decodedCombined.isEmpty ? input : (input + "\n" + decodedCombined)
+        let decodedWrapper = unwrapStrictInlineLoadstring(from: input) ?? ""
+        let searchCorpus = decodedWrapper.isEmpty ? input : (input + "\n" + decodedWrapper)
 
         let scriptKey = firstCapture(
             pattern: #"script_key\s*=\s*["']([^"']+)["']"#,
@@ -95,12 +95,12 @@ enum ObfuscatedLoadstringEngine {
                 kind: .invalid,
                 summary: "Từ chối: Không tìm thấy cấu trúc loadstring(...) của Roblox.",
                 extractedURLs: [],
-                decodedInlineCode: decodedCombined.isEmpty ? nil : decodedCombined,
+                decodedInlineCode: decodedWrapper.isEmpty ? nil : decodedWrapper,
                 detectedScriptKey: scriptKey
             )
         }
 
-        let isEncoded = !decodedCombined.isEmpty
+        let isEncoded = !decodedWrapper.isEmpty
         let hasGitHub = urls.contains {
             $0.contains("raw.githubusercontent.com")
                 || $0.contains("api.github.com")
@@ -111,7 +111,7 @@ enum ObfuscatedLoadstringEngine {
         let summary: String
         if isEncoded {
             kind = .inlineEncoded
-            summary = "Phát hiện loadstring mã hóa chuỗi (có thể gỡ thẳng ra dạng local)."
+            summary = "Phát hiện vỏ loadstring mã hóa chuỗi (có thể gỡ ra bản local)."
         } else if scriptKey != nil {
             kind = .keyProtectedLoader
             summary = "Phát hiện loader riêng tư có Script Key."
@@ -131,12 +131,12 @@ enum ObfuscatedLoadstringEngine {
             kind: kind,
             summary: summary,
             extractedURLs: urls,
-            decodedInlineCode: decodedCombined.isEmpty ? nil : decodedCombined,
+            decodedInlineCode: decodedWrapper.isEmpty ? nil : decodedWrapper,
             detectedScriptKey: scriptKey
         )
     }
 
-    /// Tự động gỡ nhiều lớp loadstring (HttpGet / Private Repo / Byte / string.char / [[...]]) ra mã nguồn Luau dạng local
+    /// Gỡ vỏ loadstring (HttpGet / Private Repo / vỏ bọc chuỗi) ra mã nguồn Luau local nguyên vẹn, không làm hỏng hay mất code
     static func extractToLocal(
         from rawInput: String,
         config: PrivateFetchConfig,
@@ -148,28 +148,30 @@ enum ObfuscatedLoadstringEngine {
         var lastFetchedURL: String?
 
         while layers < maxDepth {
-            // 1. Ưu tiên giải mã lớp chuỗi mã hóa nội bộ (byte escape, hex, string.char, [[...]])
-            if let decoded = decodeInlineLayer(from: current),
-               decoded != current,
-               !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // 1. Chỉ bóc lớp khi TOÀN BỘ chuỗi hiện tại là 1 vỏ bọc loadstring("...")() / string.char / [[...]]
+            if let unwrapped = unwrapStrictInlineLoadstring(from: current),
+               unwrapped != current,
+               !unwrapped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 layers += 1
-                steps.append("Lớp \(layers): Giải mã chuỗi nội bộ trong loadstring.")
-                current = decoded
+                steps.append("Lớp \(layers): Gỡ vỏ bọc loadstring mã hóa chuỗi.")
+                current = unwrapped.trimmingCharacters(in: .whitespacesAndNewlines)
                 continue
             }
 
-            // 2. Nếu lớp hiện tại vẫn là loader gọi game:HttpGet("..."), tải nội dung về để bóc tiếp
-            let isLoaderShell = current.range(
-                of: #"loadstring\s*\([\s\S]*?HttpGet"#,
-                options: [.regularExpression, .caseInsensitive]
-            ) != nil
+            // 2. Chỉ tải URL khi lớp hiện tại thực sự là 1 loader ngắn gọi game:HttpGet (<= 1.500 ký tự)
+            // Tránh việc tải nhầm link thư viện UI nằm giữa script chính dài hàng chục KB
+            let isShortLoaderShell = current.count <= 1500
+                && current.range(
+                    of: #"loadstring\s*\([\s\S]*?HttpGet"#,
+                    options: [.regularExpression, .caseInsensitive]
+                ) != nil
 
             let urls = uniqueMatches(pattern: #"https?://[^\s"'<>)\]]+"#, in: current)
-            if isLoaderShell, let firstURL = urls.first {
+            if isShortLoaderShell, let firstURL = urls.first {
                 let fetched = try await fetchSource(from: firstURL, config: config)
                 layers += 1
                 lastFetchedURL = firstURL
-                steps.append("Lớp \(layers): Tải nguồn từ \(URL(string: firstURL)?.host ?? "URL") về cục bộ.")
+                steps.append("Lớp \(layers): Tải toàn bộ mã nguồn từ \(URL(string: firstURL)?.host ?? "URL") (\(fetched.count) ký tự).")
                 current = fetched.trimmingCharacters(in: .whitespacesAndNewlines)
                 continue
             }
@@ -184,17 +186,29 @@ enum ObfuscatedLoadstringEngine {
         let report = analyzePayload(current)
         let header = """
         -- Extracted to Local Luau (.lua)
-        -- Layers unwrapped: \(layers) | SHA-256: \(report.sha256Short)
+        -- Layers unwrapped: \(layers) | Size: \(current.count) chars | SHA-256: \(report.sha256Short)
         -- Detector: \(report.obfuscatorName)
         """
 
+        // Bản thô: GIỮ NGUYÊN 100% mã nguồn tải về để đảm bảo chạy được trên Executor
         let rawWithHeader = header + "\n\n" + current
-        let formattedBody = (!report.isVMObfuscated && current.count <= 60_000)
-            ? beautifyLuau(current)
-            : current
-        let formattedWithHeader = header + "\n\n" + formattedBody
-        let locals = extractLocalDeclarations(in: formattedBody)
 
+        // Bản dễ đọc: giải mã chuỗi \số an toàn NGAY TẠI CHỖ (giữ nguyên toàn bộ code xung quanh)
+        let readableBody: String
+        if report.isVMObfuscated {
+            let inPlaceDecoded = decodeSafeEscapedLiteralsInPlace(current)
+            readableBody = inPlaceDecoded
+            if inPlaceDecoded != current {
+                steps.append("Đã giải mã các chuỗi byte ASCII ngay tại chỗ để dễ đọc (bản thô vẫn giữ nguyên 100%).")
+            }
+        } else if current.count <= 80_000 {
+            readableBody = beautifyLuau(decodeSafeEscapedLiteralsInPlace(current))
+        } else {
+            readableBody = current
+        }
+
+        let formattedWithHeader = header + "\n\n" + readableBody
+        let locals = extractLocalDeclarations(in: readableBody)
         let filename = makeSuggestedFilename(from: lastFetchedURL)
 
         return LocalExtractionResult(
@@ -287,26 +301,39 @@ enum ObfuscatedLoadstringEngine {
             }
         }
 
-        if !isVM && entropy > 5.3 && rawCode.count > 500 {
-            detectedName = "Mã hóa VM / Nén mật độ cao"
-            isVM = true
+        // Nhận diện kiểu mã hóa chuỗi byte + VM tùy chỉnh (thường gặp ở RedzHub / WeAreDevs / Custom VM)
+        if !isVM {
+            let escapedCount = countMatches(pattern: #"\\\d{2,3}"#, in: String(rawCode.prefix(20000)))
+            let lines = rawCode.components(separatedBy: .newlines)
+            let maxLineLength = lines.map(\.count).max() ?? 0
+
+            if escapedCount >= 25 {
+                detectedName = "Obfuscated VM / Mã hóa chuỗi byte (Custom)"
+                isVM = true
+            } else if entropy > 5.3 && rawCode.count > 500 {
+                detectedName = "Mã hóa VM / Nén mật độ cao"
+                isVM = true
+            } else if maxLineLength > 4000 && rawCode.count > 4000 {
+                detectedName = "Minified / Obfuscated 1 dòng"
+                isVM = true
+            }
         }
 
         if isVM {
-            warnings.append("File đã tải về dạng local nhưng bên trong vẫn bị mã hóa VM (\(detectedName)) — không thể dịch ngược tĩnh ra biến local gốc.")
+            warnings.append("Script đã tải về đủ bản local (\(rawCode.count) ký tự) nhưng bị mã hóa (\(detectedName)). Tắt mục 'Tách dòng' nếu bạn muốn copy nguyên bản chạy trên Executor.")
         }
 
-        let decodedInside = decodeInlineLayer(from: rawCode) ?? ""
+        let inPlacePreview = decodeSafeEscapedLiteralsInPlace(String(rawCode.prefix(50000)))
         let hiddenURLs = uniqueMatches(
             pattern: #"https?://[^\s"'<>)\]]+"#,
-            in: rawCode + "\n" + decodedInside
+            in: inPlacePreview
         )
 
-        if rawCode.range(of: #"discord(app)?\.com/api/webhooks"#, options: [.regularExpression, .caseInsensitive]) != nil {
+        if inPlacePreview.range(of: #"discord(app)?\.com/api/webhooks"#, options: [.regularExpression, .caseInsensitive]) != nil {
             warnings.append("Phát hiện Discord Webhook bên trong mã nguồn.")
         }
 
-        let usesPCOnly = rawCode.range(
+        let usesPCOnly = inPlacePreview.range(
             of: #"\b(mouse1click|mouse1press|mouse2click|keypress|keyrelease|rconsoleprint)\b"#,
             options: .regularExpression
         ) != nil
@@ -319,7 +346,7 @@ enum ObfuscatedLoadstringEngine {
         if usesPCOnly {
             assessment = "Cảnh báo: Có hàm chỉ dành cho PC"
         } else if isVM {
-            assessment = "Đã lưu dạng Local VM — chạy được trên Executor iOS đủ UNC"
+            assessment = "Đã tải đủ bản Local (bị mã hóa VM) — chạy được trên Executor iOS"
         } else {
             assessment = "Đã tách ra Luau local sạch, sẵn sàng dùng trên Mobile"
         }
@@ -358,102 +385,136 @@ enum ObfuscatedLoadstringEngine {
         return masked
     }
 
-    // MARK: - Inline Decoders & Local Luau Beautifier
+    // MARK: - Strict Wrapper Unwrappers (An toàn, không cắt mất code)
 
-    static func decodeInlineLayer(from text: String) -> String? {
-        if let esc = decodeLuaEscapes(in: text), !esc.isEmpty {
-            return esc
-        }
-        if let chars = decodeStringChar(in: text), !chars.isEmpty {
-            return chars
-        }
-        if let longBracket = firstCapture(
-            pattern: #"loadstring\s*\(\s*\[\[([\s\S]+?)\]\]\s*\)\s*\(\s*\)"#,
-            in: text
+    /// Chỉ gỡ khi TOÀN BỘ đoạn văn bản là 1 vỏ bọc loadstring(...)() duy nhất
+    static func unwrapStrictInlineLoadstring(from text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. loadstring("\104\116...")() hoặc loadstring('\x68\x74...')()
+        if let inner = firstCapture(
+            pattern: #"^\s*(?:return\s+)?loadstring\s*\(\s*"([^"\r\n]+)"\s*\)\s*\(\s*\)\s*;?\s*$"#,
+            in: trimmed
+        ) ?? firstCapture(
+            pattern: #"^\s*(?:return\s+)?loadstring\s*\(\s*'([^'\r\n]+)'\s*\)\s*\(\s*\)\s*;?\s*$"#,
+            in: trimmed
         ) {
-            return longBracket.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let concat = decodeTableConcat(in: text), !concat.isEmpty {
-            return concat
-        }
-        return nil
-    }
-
-    static func decodeLuaEscapes(in text: String) -> String? {
-        var bytes: [UInt8] = []
-
-        if let decRegex = try? NSRegularExpression(pattern: #"\\(\d{1,3})"#, options: []) {
-            let range = NSRange(text.startIndex..., in: text)
-            let matches = decRegex.matches(in: text, range: range)
-            if matches.count >= 4 {
-                for m in matches {
-                    if let r = Range(m.range(at: 1), in: text),
-                       let val = UInt8(text[r]) {
-                        bytes.append(val)
-                    }
-                }
+            if let decoded = decodeSingleEscapeString(inner), !decoded.isEmpty {
+                return decoded
             }
+            return inner
         }
 
-        if bytes.isEmpty,
-           let hexRegex = try? NSRegularExpression(pattern: #"\\x([0-9a-fA-F]{2})"#, options: []) {
-            let range = NSRange(text.startIndex..., in: text)
-            let matches = hexRegex.matches(in: text, range: range)
-            if matches.count >= 4 {
-                for m in matches {
-                    if let r = Range(m.range(at: 1), in: text),
-                       let val = UInt8(text[r], radix: 16) {
-                        bytes.append(val)
-                    }
-                }
-            }
-        }
-
-        guard !bytes.isEmpty, let decoded = String(bytes: bytes, encoding: .utf8) else {
-            return nil
-        }
-        return decoded
-    }
-
-    static func decodeStringChar(in text: String) -> String? {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"string\s*\.\s*char\s*\(\s*([0-9,\s]+)\s*\)"#,
-            options: [.caseInsensitive]
-        ) else { return nil }
-
-        let range = NSRange(text.startIndex..., in: text)
-        var outputs: [String] = []
-        for match in regex.matches(in: text, range: range) {
-            guard let listRange = Range(match.range(at: 1), in: text) else { continue }
-            let nums = text[listRange]
+        // 2. loadstring(string.char(104, 116, ...))()
+        if let numsText = firstCapture(
+            pattern: #"^\s*(?:return\s+)?loadstring\s*\(\s*string\s*\.\s*char\s*\(\s*([0-9,\s]+)\s*\)\s*\)\s*\(\s*\)\s*;?\s*$"#,
+            in: trimmed
+        ) {
+            let nums = numsText
                 .split(separator: ",")
                 .compactMap { UInt8($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             if nums.count >= 4, let decoded = String(bytes: nums, encoding: .utf8) {
-                outputs.append(decoded)
+                return decoded
             }
         }
-        return outputs.isEmpty ? nil : outputs.joined(separator: "\n")
+
+        // 3. loadstring([[ ... ]])()
+        if let longBracket = firstCapture(
+            pattern: #"^\s*(?:return\s+)?loadstring\s*\(\s*\[\[([\s\S]+?)\]\]\s*\)\s*\(\s*\)\s*;?\s*$"#,
+            in: trimmed
+        ) {
+            return longBracket.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // 4. loadstring(table.concat({"a", "b", ...}))()
+        if let block = firstCapture(
+            pattern: #"^\s*(?:return\s+)?loadstring\s*\(\s*table\s*\.\s*concat\s*\(\s*\{([\s\S]+?)\}\s*\)\s*\)\s*\(\s*\)\s*;?\s*$"#,
+            in: trimmed
+        ) {
+            if let itemRegex = try? NSRegularExpression(pattern: #"["']([^"']*)["']"#, options: []) {
+                let range = NSRange(block.startIndex..., in: block)
+                let parts = itemRegex.matches(in: block, range: range).compactMap { m -> String? in
+                    guard let r = Range(m.range(at: 1), in: block) else { return nil }
+                    return String(block[r])
+                }
+                let joined = parts.joined()
+                if joined.count >= 6 {
+                    return joined
+                }
+            }
+        }
+
+        return nil
     }
 
-    private static func decodeTableConcat(in text: String) -> String? {
-        guard let block = firstCapture(
-            pattern: #"table\s*\.\s*concat\s*\(\s*\{([\s\S]+?)\}\s*\)"#,
-            in: text
+    /// Giải mã các chuỗi dạng "\116\111\110..." NGAY TẠI CHỖ trong code mà giữ nguyên 100% cấu trúc Lua xung quanh
+    static func decodeSafeEscapedLiteralsInPlace(_ code: String) -> String {
+        guard code.count <= 250_000 else { return code }
+        guard let regex = try? NSRegularExpression(
+            pattern: ##"(["'])((?:\\(?:\d{1,3}|x[0-9a-fA-F]{2}))+)\1"##,
+            options: []
+        ) else {
+            return code
+        }
+
+        let nsText = NSMutableString(string: code)
+        let matches = regex.matches(in: code, range: NSRange(location: 0, length: nsText.length))
+
+        for match in matches.reversed() {
+            let quote = nsText.substring(with: match.range(at: 1))
+            let escapedContent = nsText.substring(with: match.range(at: 2))
+
+            guard let bytes = parseEscapedBytes(escapedContent), !bytes.isEmpty else { continue }
+            // Chỉ thay thế khi toàn bộ byte là ký tự ASCII in được, không chứa dấu nháy hay backslash
+            let isSafePrintable = bytes.allSatisfy { b in
+                b >= 32 && b <= 126 && b != 34 && b != 39 && b != 92
+            }
+            if isSafePrintable, let plain = String(bytes: bytes, encoding: .ascii) {
+                nsText.replaceCharacters(in: match.range, with: "\(quote)\(plain)\(quote)")
+            }
+        }
+
+        return nsText as String
+    }
+
+    private static func decodeSingleEscapeString(_ text: String) -> String? {
+        guard let bytes = parseEscapedBytes(text), !bytes.isEmpty else { return nil }
+        return String(bytes: bytes, encoding: .utf8)
+    }
+
+    private static func parseEscapedBytes(_ text: String) -> [UInt8]? {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\\(?:x([0-9a-fA-F]{2})|(\d{1,3}))"#,
+            options: []
         ) else { return nil }
 
-        guard let itemRegex = try? NSRegularExpression(pattern: #"["']([^"']*)["']"#, options: []) else {
-            return nil
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return nil }
+
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(matches.count)
+        for m in matches {
+            if m.range(at: 1).location != NSNotFound {
+                let hex = ns.substring(with: m.range(at: 1))
+                if let val = UInt8(hex, radix: 16) {
+                    bytes.append(val)
+                } else {
+                    return nil
+                }
+            } else if m.range(at: 2).location != NSNotFound {
+                let dec = ns.substring(with: m.range(at: 2))
+                if let val = UInt8(dec) {
+                    bytes.append(val)
+                } else {
+                    return nil
+                }
+            }
         }
-        let range = NSRange(block.startIndex..., in: block)
-        let parts = itemRegex.matches(in: block, range: range).compactMap { m -> String? in
-            guard let r = Range(m.range(at: 1), in: block) else { return nil }
-            return String(block[r])
-        }
-        let joined = parts.joined()
-        return joined.count >= 6 ? joined : nil
+        return bytes
     }
 
-    /// Tách dòng nhẹ cho script Luau bị viết dồn 1 dòng (giữ nguyên chuỗi ký tự và comment)
+    /// Tách dòng nhẹ cho script Luau thường bị viết dồn 1 dòng
     static func beautifyLuau(_ code: String) -> String {
         let normalized = code.replacingOccurrences(of: "\r\n", with: "\n")
         var result = ""
@@ -501,7 +562,6 @@ enum ObfuscatedLoadstringEngine {
             i += 1
         }
 
-        // Thụt lề cơ bản cho các khối local function / if / for / while / end
         let lines = result.components(separatedBy: .newlines)
         var indent = 0
         var formattedLines: [String] = []
@@ -571,6 +631,13 @@ enum ObfuscatedLoadstringEngine {
             let p = Double(count) / total
             return acc - p * log2(p)
         }
+    }
+
+    private static func countMatches(pattern: String, in text: String) -> Int {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+            return 0
+        }
+        return regex.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
     }
 
     private static func firstCapture(pattern: String, in text: String) -> String? {
