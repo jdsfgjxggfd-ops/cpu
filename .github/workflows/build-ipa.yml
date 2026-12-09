@@ -1,0 +1,73 @@
+name: Build RBX Private IPA (iOS 26)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Tự động chọn Xcode mới nhất (Xcode 26)
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Chọn Xcode: $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks | grep iphoneos
+
+      - name: Cài XcodeGen nhanh (tắt Homebrew Auto-Update)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Tạo file Xcode project
+        run: xcodegen generate
+
+      - name: Build ứng dụng iOS 26 (Unsigned)
+        run: |
+          xcodebuild \
+            -project RobloxPrivateLoadstring.xcodeproj \
+            -scheme RobloxPrivateLoadstring \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build
+
+      - name: Đóng gói file .ipa
+        run: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Lỗi: Không tìm thấy file .app sau khi build."
+            exit 1
+          fi
+          rm -rf Payload RobloxPrivateLoadstring.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr RobloxPrivateLoadstring.ipa Payload
+          ls -lh RobloxPrivateLoadstring.ipa
+
+      - name: Tải file IPA lên Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RobloxPrivateLoadstring-iOS26-IPA
+          path: RobloxPrivateLoadstring.ipa
+          retention-days: 30
