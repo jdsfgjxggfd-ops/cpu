@@ -1,8 +1,10 @@
+import LocalAuthentication
+import Security
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-struct LuaFileDocument: FileDocument {
+private struct LuaExportDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.plainText] }
     var text: String
 
@@ -12,10 +14,10 @@ struct LuaFileDocument: FileDocument {
 
     init(configuration: ReadConfiguration) throws {
         if let data = configuration.file.regularFileContents,
-           let string = String(data: data, encoding: .utf8) {
-            text = string
+           let content = String(data: data, encoding: .utf8) {
+            self.text = content
         } else {
-            text = ""
+            self.text = ""
         }
     }
 
@@ -24,609 +26,673 @@ struct LuaFileDocument: FileDocument {
     }
 }
 
-@MainActor
-final class PrivateAppState: ObservableObject {
-    @Published var scripts: [SavedPrivateScript] = [] {
-        didSet { saveScripts() }
-    }
-    @Published var githubToken: String {
-        didSet { KeychainHelper.save(githubToken, account: "github_pat") }
-    }
-    @Published var userAgent: String {
-        didSet { UserDefaults.standard.set(userAgent, forKey: "rbx_user_agent") }
-    }
-    @Published var customHeaderName: String {
-        didSet { KeychainHelper.save(customHeaderName, account: "custom_header_name") }
-    }
-    @Published var customHeaderValue: String {
-        didSet { KeychainHelper.save(customHeaderValue, account: "custom_header_val") }
-    }
-    @Published var hideSensitiveOnScreen = true
+private enum LocalAuthKeychain {
+    private static let service = "com.robloxprivate.loadstring.v3"
 
-    private let scriptsKey = "rbx_private_vault_scripts_v1"
-
-    init() {
-        self.githubToken = KeychainHelper.read(account: "github_pat")
-        self.customHeaderName = KeychainHelper.read(account: "custom_header_name")
-        self.customHeaderValue = KeychainHelper.read(account: "custom_header_val")
-        self.userAgent = UserDefaults.standard.string(forKey: "rbx_user_agent") ?? "Roblox/WinInet"
-        loadScripts()
+    static func save(_ value: String, account: String) {
+        let data = Data(value.utf8)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        guard !value.isEmpty else { return }
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        SecItemAdd(addQuery as CFDictionary, nil)
     }
 
-    var fetchConfig: PrivateFetchConfig {
-        PrivateFetchConfig(
+    static func load(account: String) -> String {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let string = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return string
+    }
+}
+
+struct ContentView: View {
+    @State private var selectedTab = 0
+
+    // Extractor states
+    @State private var inputScript = ""
+    @State private var extractionMode: ExtractionMode = .thorough
+    @State private var isExtracting = false
+    @State private var extractionResult: LocalExtractionResult?
+    @State private var useFormattedOutput = true
+    @State private var errorMessage: String?
+    @State private var toastMessage: String?
+
+    // Export & Save Vault states
+    @State private var showExporter = false
+    @State private var exportDocument = LuaExportDocument()
+    @State private var showSaveSheet = false
+    @State private var saveScriptName = ""
+    @State private var saveGameName = "Roblox"
+    @State private var savedScripts: [SavedPrivateScript] = []
+
+    // Private Auth & Lock states
+    @State private var githubToken = ""
+    @AppStorage("rbx_user_agent") private var userAgent = "Roblox/WinInet"
+    @AppStorage("rbx_custom_header_name") private var customHeaderName = ""
+    @State private var customHeaderValue = ""
+    @AppStorage("rbx_require_faceid") private var requireFaceID = false
+    @State private var isUnlocked = true
+    @State private var hasCheckedLock = false
+
+    private let vaultStorageKey = "rbx_saved_private_scripts_v3"
+
+    private var parseResult: RobloxParseResult {
+        ObfuscatedLoadstringEngine.parse(inputScript)
+    }
+
+    private var activeOutputCode: String {
+        guard let result = extractionResult else { return "" }
+        return useFormattedOutput ? result.formattedLocalCode : result.rawLocalCode
+    }
+
+    private var previewCode: String {
+        let full = activeOutputCode
+        if full.count > 25_000 {
+            return String(full.prefix(25_000))
+                + "\n\n-- [Đang xem trước 25.000 / \(full.count) ký tự để mượt máy — bấm Copy Local hoặc Lưu file để lấy trọn 100%]"
+        }
+        return full
+    }
+
+    var body: some View {
+        Group {
+            if isUnlocked {
+                mainTabs
+            } else {
+                lockScreen
+            }
+        }
+        .overlay(alignment: .top) {
+            if let toast = toastMessage {
+                Text(toast)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(.black.opacity(0.85), in: Capsule())
+                    .padding(.top, 10)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: toastMessage)
+        .onAppear {
+            loadPersistedData()
+            if !hasCheckedLock {
+                hasCheckedLock = true
+                if requireFaceID {
+                    isUnlocked = false
+                    authenticateFaceID()
+                }
+            }
+        }
+        .fileExporter(
+            isPresented: $showExporter,
+            document: exportDocument,
+            contentType: .plainText,
+            defaultFilename: extractionResult?.suggestedFilename ?? "script_local.lua"
+        ) { result in
+            switch result {
+            case .success:
+                showToast("Đã lưu file .lua thành công")
+            case .failure(let err):
+                errorMessage = "Không thể lưu file: \(err.localizedDescription)"
+            }
+        }
+        .sheet(isPresented: $showSaveSheet) {
+            saveToVaultSheet
+        }
+    }
+
+    // MARK: - Main Tabs
+
+    private var mainTabs: some View {
+        TabView(selection: $selectedTab) {
+            extractorTab
+                .tabItem {
+                    Label("Tách Local", systemImage: "doc.text.magnifyingglass")
+                }
+                .tag(0)
+
+            vaultTab
+                .tabItem {
+                    Label("Kho Script", systemImage: "folder.fill")
+                }
+                .tag(1)
+
+            privateAuthTab
+                .tabItem {
+                    Label("Private Auth", systemImage: "key.fill")
+                }
+                .tag(2)
+        }
+    }
+
+    // MARK: - Tab 1: Extractor
+
+    private var extractorTab: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    inputSection
+                    modeSelectorSection
+                    actionButtonSection
+
+                    if let err = errorMessage {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(err)
+                                .font(.footnote)
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                    }
+
+                    if let result = extractionResult {
+                        resultSection(result)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("RBX Local v3.1")
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            inputScript = clip
+                            showToast("Đã dán từ bảng nhớ tạm")
+                        }
+                    } label: {
+                        Label("Dán", systemImage: "doc.on.clipboard")
+                    }
+
+                    if !inputScript.isEmpty {
+                        Button(role: .destructive) {
+                            inputScript = ""
+                            extractionResult = nil
+                            errorMessage = nil
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var inputSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Link hoặc Loadstring Roblox")
+                    .font(.headline)
+                Spacer()
+                Button("Ẩn phím") {
+                    hideKeyboard()
+                }
+                .font(.caption)
+            }
+
+            TextEditor(text: $inputScript)
+                .font(.system(.footnote, design: .monospaced))
+                .frame(minHeight: 120, maxHeight: 180)
+                .padding(8)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(parseResult.isValid ? Color.green.opacity(0.5) : Color.gray.opacity(0.25), lineWidth: 1)
+                )
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+
+            HStack(spacing: 6) {
+                Image(systemName: parseResult.isValid ? "checkmark.circle.fill" : "info.circle")
+                    .foregroundStyle(parseResult.isValid ? .green : .secondary)
+                Text(parseResult.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var modeSelectorSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Chế độ tách & lọc local")
+                .font(.subheadline.weight(.semibold))
+
+            Picker("Chế độ tách", selection: $extractionMode) {
+                ForEach(ExtractionMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(extractionMode.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var actionButtonSection: some View {
+        Button {
+            hideKeyboard()
+            runExtraction()
+        } label: {
+            HStack(spacing: 10) {
+                if isExtracting {
+                    ProgressView()
+                        .tint(.white)
+                    Text("Đang tách (\(extractionMode.rawValue))...")
+                } else {
+                    Image(systemName: "wand.and.stars")
+                    Text("Lấy ra dạng Local (.lua)")
+                }
+            }
+            .font(.headline)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .background(parseResult.isValid && !isExtracting ? Color.blue : Color.gray)
+            .foregroundStyle(.white)
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .disabled(!parseResult.isValid || isExtracting)
+    }
+
+    @ViewBuilder
+    private func resultSection(_ result: LocalExtractionResult) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Divider()
+
+            HStack {
+                Text("Bản Local Luau")
+                    .font(.title3.bold())
+                Spacer()
+                Text(result.report.obfuscatorName)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        (result.report.isVMObfuscated ? Color.orange : Color.green).opacity(0.18),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(result.report.isVMObfuscated ? .orange : .green)
+            }
+
+            Toggle(isOn: $useFormattedOutput) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Tách dòng & lọc local (đã giải mã)")
+                        .font(.subheadline.weight(.medium))
+                    Text(useFormattedOutput ? "Đang hiện bản đã lọc, gộp chuỗi & tách dòng" : "Đang hiện bản thô nguyên gốc tải từ nguồn")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+
+            // Quick Actions
+            HStack(spacing: 10) {
+                Button {
+                    UIPasteboard.general.string = activeOutputCode
+                    showToast("Đã copy \(activeOutputCode.count) ký tự")
+                } label: {
+                    Label("Copy Local", systemImage: "doc.on.doc")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                Button {
+                    exportDocument = LuaExportDocument(text: activeOutputCode)
+                    showExporter = true
+                } label: {
+                    Label("Lưu .lua", systemImage: "square.and.arrow.down")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                Button {
+                    saveScriptName = result.suggestedFilename.replacingOccurrences(of: "_local.lua", with: "")
+                    showSaveSheet = true
+                } label: {
+                    Image(systemName: "bookmark.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color.purple.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+
+            // Report & Warnings
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Đánh giá: \(result.report.mobileAssessment)")
+                    .font(.caption.weight(.semibold))
+                Text("Gỡ: \(result.layersUnwrapped) lớp • Entropy: \(String(format: "%.2f", result.report.entropy)) • SHA: \(result.report.sha256Short)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                ForEach(result.report.warnings, id: \.self) { warn in
+                    Label(warn, systemImage: "exclamationmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                if !result.report.hiddenURLs.isEmpty {
+                    DisclosureGroup("URL phát hiện (\(result.report.hiddenURLs.count))") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(result.report.hiddenURLs, id: \.self) { url in
+                                Text(url)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .padding(.vertical, 2)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+
+            // Steps & Locals
+            DisclosureGroup("Các bước đã gỡ (\(result.stepLog.count))") {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(result.stepLog.enumerated()), id: \.offset) { idx, step in
+                        Text("\(idx + 1). \(step)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
+            }
+            .font(.subheadline.weight(.semibold))
+
+            if !result.localDeclarations.isEmpty {
+                DisclosureGroup("Biến local phát hiện (\(result.localDeclarations.count))") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(result.localDeclarations.prefix(40), id: \.self) { decl in
+                                Text(decl)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.blue.opacity(0.12), in: Capsule())
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+            }
+
+            // Code Preview
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Xem trước mã nguồn (\(activeOutputCode.count) ký tự)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                ScrollView([.vertical, .horizontal]) {
+                    Text(previewCode)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                }
+                .frame(height: 360)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+    }
+
+    // MARK: - Tab 2: Vault
+
+    private var vaultTab: some View {
+        NavigationStack {
+            List {
+                if savedScripts.isEmpty {
+                    ContentUnavailableView(
+                        "Kho script trống",
+                        systemImage: "tray",
+                        description: Text("Sau khi tách xong, bấm biểu tượng dấu trang để lưu bản local vào đây.")
+                    )
+                } else {
+                    ForEach(savedScripts) { item in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(item.name)
+                                    .font(.headline)
+                                Spacer()
+                                Text(item.gameName)
+                                    .font(.caption)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.blue.opacity(0.15), in: Capsule())
+                            }
+
+                            Text(ObfuscatedLoadstringEngine.maskSensitive(item.loadstringCode))
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+
+                            HStack(spacing: 12) {
+                                Button("Mở lại") {
+                                    inputScript = item.loadstringCode
+                                    selectedTab = 0
+                                    showToast("Đã nạp \(item.name)")
+                                }
+                                .font(.caption.weight(.semibold))
+
+                                if let localCode = item.localExtractedCode, !localCode.isEmpty {
+                                    Button("Copy Local") {
+                                        UIPasteboard.general.string = localCode
+                                        showToast("Đã copy bản local của \(item.name)")
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.green)
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .onDelete { offsets in
+                        savedScripts.remove(atOffsets: offsets)
+                        persistScripts()
+                    }
+                }
+            }
+            .navigationTitle("Kho Script Local")
+        }
+    }
+
+    // MARK: - Tab 3: Private Auth
+
+    private var privateAuthTab: some View {
+        NavigationStack {
+            Form {
+                Section("GitHub Private Repo") {
+                    SecureField("GitHub Personal Access Token (ghp_...)", text: $githubToken)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .onChange(of: githubToken) {
+                            LocalAuthKeychain.save(githubToken, account: "github_token")
+                        }
+                }
+
+                Section("Header tùy chỉnh (tuỳ chọn)") {
+                    TextField("User-Agent", text: $userAgent)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+
+                    TextField("Tên Header (vd: X-Api-Key)", text: $customHeaderName)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+
+                    SecureField("Giá trị Header", text: $customHeaderValue)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .onChange(of: customHeaderValue) {
+                            LocalAuthKeychain.save(customHeaderValue, account: "custom_header_value")
+                        }
+                }
+
+                Section("Bảo mật") {
+                    Toggle("Khóa ứng dụng bằng Face ID", isOn: $requireFaceID)
+                }
+            }
+            .navigationTitle("Private Auth")
+        }
+    }
+
+    // MARK: - Sheets & Lock Screen
+
+    private var saveToVaultSheet: some View {
+        NavigationStack {
+            Form {
+                TextField("Tên script", text: $saveScriptName)
+                TextField("Tên game", text: $saveGameName)
+            }
+            .navigationTitle("Lưu vào Kho Script")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { showSaveSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu") {
+                        let name = saveScriptName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let newItem = SavedPrivateScript(
+                            name: name.isEmpty ? "Script mới" : name,
+                            gameName: saveGameName.isEmpty ? "Roblox" : saveGameName,
+                            loadstringCode: inputScript,
+                            isPrivateRepo: !githubToken.isEmpty,
+                            lastHash: extractionResult?.report.sha256Short,
+                            localExtractedCode: activeOutputCode
+                        )
+                        savedScripts.insert(newItem, at: 0)
+                        persistScripts()
+                        showSaveSheet = false
+                        showToast("Đã lưu vào Kho Script")
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private var lockScreen: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "faceid")
+                .font(.system(size: 56))
+                .foregroundStyle(.blue)
+            Text("RBX Private đã khóa")
+                .font(.title2.bold())
+            Button("Mở khóa bằng Face ID") {
+                authenticateFaceID()
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding()
+    }
+
+    // MARK: - Helpers
+
+    private func runExtraction() {
+        isExtracting = true
+        errorMessage = nil
+        let source = inputScript
+        let mode = extractionMode
+        let config = PrivateFetchConfig(
             githubToken: githubToken,
             userAgent: userAgent,
             customHeaderName: customHeaderName,
             customHeaderValue: customHeaderValue
         )
-    }
-
-    func addScript(
-        name: String,
-        gameName: String,
-        code: String,
-        isPrivateRepo: Bool,
-        localExtractedCode: String? = nil,
-        hash: String? = nil
-    ) {
-        scripts.insert(
-            SavedPrivateScript(
-                name: name,
-                gameName: gameName,
-                loadstringCode: code,
-                isPrivateRepo: isPrivateRepo,
-                lastHash: hash,
-                localExtractedCode: localExtractedCode
-            ),
-            at: 0
-        )
-    }
-
-    func removeScripts(at offsets: IndexSet) {
-        scripts.remove(atOffsets: offsets)
-    }
-
-    private func saveScripts() {
-        if let encoded = try? JSONEncoder().encode(scripts) {
-            UserDefaults.standard.set(encoded, forKey: scriptsKey)
-        }
-    }
-
-    private func loadScripts() {
-        guard let data = UserDefaults.standard.data(forKey: scriptsKey),
-              let decoded = try? JSONDecoder().decode([SavedPrivateScript].self, from: data) else {
-            return
-        }
-        scripts = decoded
-    }
-}
-
-struct ContentView: View {
-    @StateObject private var appState = PrivateAppState()
-    @State private var selectedTab = 0
-    @State private var inputScript = """
-    script_key = "YOUR_PRIVATE_KEY"
-    loadstring(game:HttpGet("https://raw.githubusercontent.com/user/private-repo/main/script.lua"))()
-    """
-
-    var body: some View {
-        TabView(selection: $selectedTab) {
-            Tab("Lấy Local", systemImage: "doc.text.below.ecg", value: 0) {
-                InspectorTab(inputScript: $inputScript, appState: appState)
-            }
-
-            Tab("Kho Riêng Tư", systemImage: "lock.shield", value: 1) {
-                PrivateVaultTab(appState: appState) { scriptCode in
-                    inputScript = scriptCode
-                    selectedTab = 0
-                }
-            }
-
-            Tab("Private Auth", systemImage: "key.fill", value: 2) {
-                PrivateSettingsTab(appState: appState)
-            }
-        }
-    }
-}
-
-struct InspectorTab: View {
-    @Binding var inputScript: String
-    @ObservedObject var appState: PrivateAppState
-
-    @State private var isExtracting = false
-    @State private var errorMessage: String?
-    @State private var extractionResult: LocalExtractionResult?
-
-    private var parsed: RobloxParseResult {
-        ObfuscatedLoadstringEngine.parse(inputScript)
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("Dán Loadstring Roblox (Mã hóa / Private)") {
-                    TextEditor(text: $inputScript)
-                        .font(.system(.footnote, design: .monospaced))
-                        .frame(minHeight: 120)
-                }
-
-                Section("Nhận diện cấu trúc") {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(parsed.kind.rawValue)
-                                .font(.headline)
-                            Text(parsed.summary)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: parsed.isValid ? "checkmark.shield.fill" : "xmark.octagon.fill")
-                            .foregroundStyle(parsed.isValid ? .green : .red)
-                    }
-
-                    if let key = parsed.detectedScriptKey {
-                        LabeledContent(
-                            "Script Key",
-                            value: appState.hideSensitiveOnScreen ? "••••••••" : key
-                        )
-                    }
-                }
-
-                if parsed.isValid {
-                    Section {
-                        Button {
-                            runLocalExtraction()
-                        } label: {
-                            HStack {
-                                Label("Lấy ra dạng Local (.lua)", systemImage: "arrow.down.doc.fill")
-                                    .font(.headline)
-                                Spacer()
-                                if isExtracting {
-                                    ProgressView()
-                                }
-                            }
-                        }
-                        .disabled(isExtracting)
-                    } footer: {
-                        Text("Tự động gỡ tối đa 5 lớp loadstring (HttpGet, Private Repo, byte escape, string.char) thành mã Luau local offline.")
-                    }
-                }
-
-                if let decoded = parsed.decodedInlineCode {
-                    Section("Xem nhanh lớp giải mã chuỗi") {
-                        Text(decoded)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                    }
-                }
-
-                if let errorMessage {
-                    Section("Lỗi xử lý") {
-                        Text(errorMessage)
-                            .foregroundStyle(.red)
-                    }
-                }
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("RBX Local")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Xóa", role: .destructive) {
-                        inputScript = ""
-                        errorMessage = nil
-                    }
-                    .disabled(inputScript.isEmpty)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Dán", systemImage: "doc.on.clipboard") {
-                        if let pasted = UIPasteboard.general.string {
-                            inputScript = pasted
-                        }
-                    }
-                }
-            }
-            .sheet(item: $extractionResult) { result in
-                LocalResultSheet(
-                    result: result,
-                    originalLoadstring: inputScript,
-                    appState: appState
-                )
-            }
-        }
-    }
-
-    private func runLocalExtraction() {
-        isExtracting = true
-        errorMessage = nil
-        let sourceText = inputScript
-        let config = appState.fetchConfig
 
         Task {
             do {
-                let extracted = try await ObfuscatedLoadstringEngine.extractToLocal(
-                    from: sourceText,
-                    config: config
+                let result = try await ObfuscatedLoadstringEngine.extractToLocal(
+                    from: source,
+                    config: config,
+                    mode: mode
                 )
-                await MainActor.run {
-                    extractionResult = extracted
-                    isExtracting = false
-                }
+                extractionResult = result
+                useFormattedOutput = true
+                showToast("Tách xong (\(mode.rawValue))")
             } catch {
-                await MainActor.run {
-                    errorMessage = error.localizedDescription
-                    isExtracting = false
+                errorMessage = error.localizedDescription
+            }
+            isExtracting = false
+        }
+    }
+
+    private func authenticateFaceID() {
+        let context = LAContext()
+        var err: NSError?
+        if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {
+            context.evaluatePolicy(
+                .deviceOwnerAuthentication,
+                localizedReason: "Mở khóa kho script loadstring riêng tư."
+            ) { success, _ in
+                DispatchQueue.main.async {
+                    if success { isUnlocked = true }
                 }
+            }
+        } else {
+            isUnlocked = true
+        }
+    }
+
+    private func loadPersistedData() {
+        githubToken = LocalAuthKeychain.load(account: "github_token")
+        customHeaderValue = LocalAuthKeychain.load(account: "custom_header_value")
+        if let data = UserDefaults.standard.data(forKey: vaultStorageKey),
+           let decoded = try? JSONDecoder().decode([SavedPrivateScript].self, from: data) {
+            savedScripts = decoded
+        }
+    }
+
+    private func persistScripts() {
+        if let data = try? JSONEncoder().encode(savedScripts) {
+            UserDefaults.standard.set(data, forKey: vaultStorageKey)
+        }
+    }
+
+    private func showToast(_ msg: String) {
+        toastMessage = msg
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+            if toastMessage == msg {
+                toastMessage = nil
             }
         }
     }
-}
 
-struct LocalResultSheet: View {
-    let result: LocalExtractionResult
-    let originalLoadstring: String
-    @ObservedObject var appState: PrivateAppState
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var useFormattedLocal = true
-    @State private var showExporter = false
-    @State private var exportDocument = LuaFileDocument()
-    @State private var statusBanner: String?
-
-    private var activeCode: String {
-        useFormattedLocal ? result.formattedLocalCode : result.rawLocalCode
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("Trạng thái bản Local") {
-                    LabeledContent("Số lớp đã gỡ", value: "\(result.layersUnwrapped) lớp")
-                    LabeledContent("Định dạng", value: result.report.obfuscatorName)
-                    LabeledContent("SHA-256", value: result.report.sha256Short)
-                    Label(
-                        result.report.mobileAssessment,
-                        systemImage: result.report.isMobileFriendly ? "iphone.gen3" : "exclamationmark.triangle.fill"
-                    )
-                    .foregroundStyle(result.report.isMobileFriendly ? .green : .orange)
-                }
-
-                Section("Xuất & Lưu bản Local") {
-                    Button {
-                        exportDocument = LuaFileDocument(text: activeCode)
-                        showExporter = true
-                    } label: {
-                        Label("Lưu thành file \(result.suggestedFilename) vào Tệp", systemImage: "folder.badge.plus")
-                    }
-
-                    Button {
-                        appState.addScript(
-                            name: result.suggestedFilename.replacingOccurrences(of: ".lua", with: ""),
-                            gameName: "Local Offline",
-                            code: originalLoadstring,
-                            isPrivateRepo: !appState.githubToken.isEmpty,
-                            localExtractedCode: activeCode,
-                            hash: result.report.sha256Short
-                        )
-                        statusBanner = "Đã lưu bản Local vào Kho Riêng Tư (xem offline được)."
-                    } label: {
-                        Label("Lưu vào Kho Riêng Tư (Offline)", systemImage: "lock.doc")
-                    }
-
-                    ShareLink(item: activeCode) {
-                        Label("Chia sẻ mã Luau Local", systemImage: "square.and.arrow.up")
-                    }
-
-                    if let statusBanner {
-                        Text(statusBanner)
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    }
-                }
-
-                if !result.stepLog.isEmpty {
-                    Section("Các bước đã gỡ") {
-                        ForEach(result.stepLog, id: \.self) { step in
-                            Text(step)
-                                .font(.caption)
-                        }
-                    }
-                }
-
-                if !result.localDeclarations.isEmpty {
-                    Section("Biến / hàm local tìm thấy (\(result.localDeclarations.count))") {
-                        Text(result.localDeclarations.joined(separator: ", "))
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if !result.report.warnings.isEmpty {
-                    Section("Cảnh báo") {
-                        ForEach(result.report.warnings, id: \.self) { warning in
-                            Label(warning, systemImage: "exclamationmark.shield")
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                }
-
-                Section("Mã nguồn Luau dạng Local") {
-                    Toggle("Tách dòng & thụt lề (local)", isOn: $useFormattedLocal)
-                    ScrollView([.horizontal, .vertical]) {
-                        Text(String(activeCode.prefix(35000)))
-                            .font(.system(.caption2, design: .monospaced))
-                            .textSelection(.enabled)
-                    }
-                    .frame(maxHeight: 300)
-                }
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Bản Local Luau")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Copy Local", systemImage: "doc.on.doc") {
-                        UIPasteboard.general.string = activeCode
-                        statusBanner = "Đã sao chép toàn bộ mã nguồn Local."
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Xong") { dismiss() }
-                }
-            }
-            .fileExporter(
-                isPresented: $showExporter,
-                document: exportDocument,
-                contentType: .plainText,
-                defaultFilename: result.suggestedFilename
-            ) { exportResult in
-                switch exportResult {
-                case .success:
-                    statusBanner = "Đã lưu file \(result.suggestedFilename) vào ứng dụng Tệp."
-                case .failure(let error):
-                    statusBanner = "Lỗi lưu file: \(error.localizedDescription)"
-                }
-            }
-        }
-    }
-}
-
-struct PrivateVaultTab: View {
-    @ObservedObject var appState: PrivateAppState
-    let onInspect: (String) -> Void
-
-    @State private var isUnlocked = false
-    @State private var showAddSheet = false
-    @State private var viewingLocalScript: SavedPrivateScript?
-    @State private var newName = ""
-    @State private var newGame = ""
-    @State private var newCode = ""
-    @State private var isPrivateRepo = true
-    @State private var validationError: String?
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if isUnlocked {
-                    List {
-                        Section {
-                            Toggle("Che Script Key & Link trên màn hình", isOn: $appState.hideSensitiveOnScreen)
-                        }
-
-                        Section("Kho script & bản Local (\(appState.scripts.count))") {
-                            if appState.scripts.isEmpty {
-                                ContentUnavailableView(
-                                    "Chưa có script nào",
-                                    systemImage: "doc.badge.plus",
-                                    description: Text("Nhấn + để thêm loadstring hoặc bấm Lưu vào Kho Riêng Tư sau khi lấy bản Local.")
-                                )
-                            } else {
-                                ForEach(appState.scripts) { item in
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        HStack {
-                                            Text(item.name)
-                                                .font(.headline)
-                                            Spacer()
-                                            if item.localExtractedCode != nil {
-                                                Image(systemName: "internaldrive.fill")
-                                                    .foregroundStyle(.blue)
-                                            }
-                                            if item.isPrivateRepo {
-                                                Image(systemName: "lock.fill")
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-
-                                        Text(item.gameName)
-                                            .font(.subheadline)
-                                            .foregroundStyle(.secondary)
-
-                                        Text(appState.hideSensitiveOnScreen
-                                             ? ObfuscatedLoadstringEngine.maskSensitive(item.loadstringCode)
-                                             : item.loadstringCode)
-                                            .font(.system(.caption, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
-
-                                        HStack {
-                                            if item.localExtractedCode != nil {
-                                                Button("Mở bản Local") {
-                                                    viewingLocalScript = item
-                                                }
-                                                .buttonStyle(.borderedProminent)
-                                                .controlSize(.small)
-                                            } else {
-                                                Button("Lấy Local") {
-                                                    onInspect(item.loadstringCode)
-                                                }
-                                                .buttonStyle(.borderedProminent)
-                                                .controlSize(.small)
-                                            }
-
-                                            Button("Copy") {
-                                                UIPasteboard.general.string = item.localExtractedCode ?? item.loadstringCode
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-                                        }
-                                        .padding(.top, 2)
-                                    }
-                                    .padding(.vertical, 4)
-                                }
-                                .onDelete(perform: appState.removeScripts)
-                            }
-                        }
-                    }
-                    .listStyle(.insetGrouped)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("Khóa", systemImage: "lock") {
-                                isUnlocked = false
-                            }
-                        }
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Thêm", systemImage: "plus") {
-                                showAddSheet = true
-                            }
-                        }
-                    }
-                } else {
-                    ContentUnavailableView {
-                        Label("Kho Riêng Tư đang khóa", systemImage: "faceid")
-                    } description: {
-                        Text("Dùng Face ID, Touch ID hoặc mật mã iPhone để xem các script Private và bản Local offline.")
-                    } actions: {
-                        Button("Mở khóa ngay") {
-                            Task {
-                                isUnlocked = await BiometricAuth.unlock()
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                }
-            }
-            .navigationTitle("Kho Riêng Tư")
-            .sheet(item: $viewingLocalScript) { saved in
-                NavigationStack {
-                    ScrollView([.horizontal, .vertical]) {
-                        Text(saved.localExtractedCode ?? saved.loadstringCode)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding()
-                    }
-                    .navigationTitle(saved.name)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("Copy Local") {
-                                UIPasteboard.general.string = saved.localExtractedCode ?? saved.loadstringCode
-                            }
-                        }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Xong") { viewingLocalScript = nil }
-                        }
-                    }
-                }
-            }
-            .sheet(isPresented: $showAddSheet) {
-                NavigationStack {
-                    Form {
-                        TextField("Tên script (VD: Private Hub V3)", text: $newName)
-                        TextField("Tên game Roblox", text: $newGame)
-                        Toggle("Dùng nguồn Private Repo", isOn: $isPrivateRepo)
-
-                        Section("Mã loadstring Roblox") {
-                            TextEditor(text: $newCode)
-                                .font(.system(.footnote, design: .monospaced))
-                                .frame(minHeight: 120)
-                        }
-
-                        if let validationError {
-                            Section {
-                                Text(validationError)
-                                    .foregroundStyle(.red)
-                            }
-                        }
-                    }
-                    .navigationTitle("Thêm Script")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Hủy") { showAddSheet = false }
-                        }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Lưu") {
-                                let parsed = ObfuscatedLoadstringEngine.parse(newCode)
-                                if !parsed.isValid {
-                                    validationError = parsed.summary
-                                    return
-                                }
-                                appState.addScript(
-                                    name: newName.isEmpty ? "Private Script" : newName,
-                                    gameName: newGame.isEmpty ? "Universal" : newGame,
-                                    code: newCode.trimmingCharacters(in: .whitespacesAndNewlines),
-                                    isPrivateRepo: isPrivateRepo
-                                )
-                                newName = ""
-                                newGame = ""
-                                newCode = ""
-                                validationError = nil
-                                showAddSheet = false
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct PrivateSettingsTab: View {
-    @ObservedObject var appState: PrivateAppState
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section(
-                    header: Text("GitHub Private Token"),
-                    footer: Text("Lưu trong iOS Keychain. Dùng để tải và lấy bản local từ repo GitHub để chế độ Private.")
-                ) {
-                    SecureField("ghp_... hoặc github_pat_...", text: $appState.githubToken)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    if !appState.githubToken.isEmpty {
-                        Button("Xóa Token đã lưu", role: .destructive) {
-                            appState.githubToken = ""
-                            KeychainHelper.delete(account: "github_pat")
-                        }
-                    }
-                }
-
-                Section(
-                    header: Text("User-Agent Mobile"),
-                    footer: Text("Một số loader chỉ trả về mã nguồn khi nhận đúng User-Agent của Roblox.")
-                ) {
-                    Picker("User-Agent", selection: $appState.userAgent) {
-                        Text("Roblox/WinInet").tag("Roblox/WinInet")
-                        Text("RobloxApp/iOS").tag("RobloxApp/iOS")
-                        Text("Delta-iOS").tag("Delta-iOS")
-                        Text("Codex-Mobile").tag("Codex-Mobile")
-                    }
-                }
-
-                Section(
-                    header: Text("Custom Header (Server riêng)"),
-                    footer: Text("Tùy chọn: gửi kèm header bí mật nếu script để trên máy chủ riêng.")
-                ) {
-                    TextField("Tên Header (VD: X-Private-Key)", text: $appState.customHeaderName)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("Giá trị Header", text: $appState.customHeaderValue)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-            }
-            .navigationTitle("Private Auth")
-        }
+    private func hideKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 }
